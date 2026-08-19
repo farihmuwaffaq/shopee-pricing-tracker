@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <title>Skintific Pricing Tracker</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <?!= HtmlService.createHtmlOutputFromFile("Stylesheet").getContent(); ?>
+</head>
+<body>
+  <header>
+    <div class="header-content">
+      <div class="logo-container">
+        <h1>SKINTIFIC</h1>
+        <p>Pricing Tracker</p>
+      </div>
+      <div class="layout-mode-control">
+        <button type="button" class="layout-toggle-btn active" id="layout-btn-mobile" onclick="changeLayoutMode('mobile')" aria-label="Tampilan Mobile">Mobile</button>
+        <button type="button" class="layout-toggle-btn" id="layout-btn-desktop" onclick="changeLayoutMode('desktop')" aria-label="Tampilan Desktop">Desktop</button>
+      </div>
+      <div class="sync-indicator pulsing" id="top-sync-indicator" style="display:none; font-size:12px; color:var(--accent-green); font-weight:600;">
+        ⚡ Syncing...
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <nav class="view-tabs" aria-label="Main views">
+      <button class="view-tab active" id="tab-products" onclick="showView('products')">Update List</button>
+      <button class="view-tab" id="tab-movement" onclick="showView('movement')">Movement</button>
+      <button class="view-tab" id="tab-backend" onclick="showView('backend')">Backend / Data Health</button>
+    </nav>
+
+    <section id="products-view" class="view-panel active">
+      <!-- Anomaly Alert Banner (Item 8) -->
+      <div id="anomaly-alert-banner" class="anomaly-alert-banner" style="display: none;">
+        <div class="anomaly-alert-content">
+          <span class="anomaly-alert-icon">⚠️</span>
+          <span id="anomaly-alert-text">Beberapa anomali harga terdeteksi. Silakan periksa data.</span>
+        </div>
+        <button type="button" class="anomaly-alert-dismiss" onclick="dismissAnomalyAlert()">✕</button>
+      </div>
+
+      <!-- Summary Section -->
+      <section class="summary-section" id="summary-section" aria-label="Ringkasan Hari Ini" style="display:none; margin-bottom: 24px;">
+        <h2 style="font-size: 16px; font-weight: 700; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
+          <span>📊 Daily Summary Snapshot</span>
+          <span class="update-date" id="summary-date" style="font-size: 11px; font-weight: 400; opacity: 0.7;"></span>
+        </h2>
+
+        <!-- KPI Grid -->
+        <div class="kpi-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 16px;">
+          <div class="kpi-card bg-neutral">
+            <div class="kpi-title">📦 Total SKU</div>
+            <div class="kpi-val" id="kpi-total-skus">-</div>
+          </div>
+          <div class="kpi-card bg-warn">
+            <div class="kpi-title" id="kpi-title-undercut">🚨 Undercut SKU</div>
+            <div class="kpi-val" id="kpi-undercut">-</div>
+            <div class="kpi-sub" id="kpi-sub-undercut" style="font-size: 10px; margin-top: 4px; opacity: 0.8;">Lebih murah dari benchmark</div>
+          </div>
+          <div class="kpi-card bg-blue">
+            <div class="kpi-title">Cheapest Channel</div>
+            <div class="kpi-val" id="kpi-cheapest-channel" style="font-size: 16px; margin-top: 4px;">-</div>
+          </div>
+          <div class="kpi-card bg-good">
+            <div class="kpi-title">Expensive Channel</div>
+            <div class="kpi-val" id="kpi-expensive-channel" style="font-size: 16px; margin-top: 4px;">-</div>
+          </div>
+        </div>
+
+        <!-- Channel Comparison Table -->
+        <div class="summary-table-wrapper" style="overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px;">
+          <table class="summary-table">
+            <thead>
+              <tr>
+                <th>Channel</th>
+                <th id="summary-comparison-cheaper-head"><span class="desktop-only">▼ Lebih Murah</span><span class="mobile-only">▼ Murah</span></th>
+                <th id="summary-comparison-expensive-head"><span class="desktop-only">▲ Lebih Mahal</span><span class="mobile-only">▲ Mahal</span></th>
+                <th>= Sama</th>
+                <th>Avg Selisih</th>
+                <th class="status-col">Status</th>
+              </tr>
+            </thead>
+            <tbody id="summary-table-body">
+              <tr><td colspan="6" style="text-align:center;">Memuat ringkasan...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Search & Filters -->
+      <section class="search-section" aria-label="Pencarian dan Filter">
+        <div class="search-wrapper">
+          <span class="search-icon">🔍</span>
+          <input
+            type="text"
+            id="search-input"
+            class="search-input"
+            placeholder="Cari nama produk, SKU, atau group..."
+            aria-label="Cari Produk"
+          >
+          <button type="button" class="search-clear-btn" id="search-clear" onclick="clearSearch()" style="display: none;" aria-label="Bersihkan pencarian">✕</button>
+        </div>
+        <div class="filter-chips" id="filter-chips" role="group" aria-label="Filter Kategori">
+          <!-- Chips will be generated dynamically -->
+        </div>
+
+        <!-- Status Filter Chips -->
+        <div class="status-filter-chips" id="status-filter-chips" role="group" aria-label="Filter Status Update" style="display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap;">
+          <div class="chip active" id="chip-status-all" onclick="filterStatus('ALL')">Semua</div>
+          <div class="chip" id="chip-status-pending" onclick="filterStatus('PENDING')">⏳ Belum Diupdate</div>
+          <div class="chip" id="chip-status-updated" onclick="filterStatus('UPDATED')">✅ Terupdate</div>
+        </div>
+
+        <div class="comparison-control-row">
+          <label for="comparison-base-select">Compare vs</label>
+          <select id="comparison-base-select" class="comparison-base-select" onchange="changeComparisonBase(this.value)" aria-label="Pilih benchmark comparison"></select>
+        </div>
+
+        <div class="export-action-row" style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button type="button" class="btn-export-csv" onclick="exportProductListCsv()">Export Product CSV</button>
+          <button type="button" class="btn-manage-skus" onclick="openSkuModal()">⚙️ Kelola SKU</button>
+        </div>
+
+        <!-- Daily Progress Tracker -->
+        <div class="progress-section" id="progress-section" style="margin-top: 14px; padding: 12px; background: var(--bg-card); border-radius: 12px; border: 1px solid var(--border-color);">
+          <div style="display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; margin-bottom: 6px;">
+            <span style="color: var(--text-secondary);">Progres Update Hari Ini</span>
+            <span id="progress-percent" style="color: var(--accent-green);">0%</span>
+          </div>
+          <div class="progress-bar-container" style="background: var(--bg-input); height: 8px; border-radius: 4px; overflow: hidden; position: relative;">
+            <div class="progress-bar-fill" id="progress-bar-fill" style="width: 0%; height: 100%; background: linear-gradient(90deg, #10b981, #34d399); transition: width 0.3s ease;"></div>
+          </div>
+          <div style="font-size: 11px; color: var(--text-secondary); margin-top: 6px; display: flex; justify-content: space-between;">
+            <span id="progress-text">0 dari 0 SKU Terupdate</span>
+            <span style="font-weight:600;" id="progress-status-icon">⏳</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Product List -->
+      <section class="product-list" id="product-list" aria-label="Daftar Produk Skintific">
+        <!-- Product cards will be generated dynamically -->
+      </section>
+    </section>
+
+    <section id="backend-view" class="view-panel" style="display:none;" aria-label="Backend Data Health">
+      <section class="movement-section data-health-section">
+        <div class="movement-header">
+          <div>
+            <h2>Backend / Data Health</h2>
+            <p>QA data pricing, source, anomaly, dan completeness sebelum daily action.</p>
+          </div>
+          <span class="update-date" id="backend-health-date"></span>
+        </div>
+
+        <div class="movement-kpi-grid data-health-kpi-grid">
+          <div class="kpi-card bg-neutral">
+            <div class="kpi-title">Total SKU</div>
+            <div class="kpi-val" id="health-total-skus">-</div>
+          </div>
+          <div class="kpi-card bg-warn">
+            <div class="kpi-title">Missing Prices</div>
+            <div class="kpi-val" id="health-missing-prices">-</div>
+          </div>
+          <div class="kpi-card bg-warn">
+            <div class="kpi-title">Anomaly Count</div>
+            <div class="kpi-val" id="health-anomaly-count">-</div>
+          </div>
+          <div class="kpi-card bg-blue">
+            <div class="kpi-title">No Source</div>
+            <div class="kpi-val" id="health-no-source">-</div>
+          </div>
+          <div class="kpi-card bg-blue">
+            <div class="kpi-title">Unavailable Source</div>
+            <div class="kpi-val" id="health-unavailable-source">-</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="movement-chart-card data-health-card">
+        <div class="movement-card-title">
+          <div>
+            <h3>Coverage & Missing Prices</h3>
+            <p>Per channel dari SKU aktif yang diterima web app.</p>
+          </div>
+        </div>
+        <div class="movement-table-wrapper">
+          <table class="movement-table data-health-table">
+            <thead>
+              <tr>
+                <th>Channel</th>
+                <th>Coverage</th>
+                <th>Missing Prices</th>
+                <th>No Source</th>
+                <th>Unavailable Source</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="backend-coverage-body">
+              <tr><td colspan="6" style="text-align:center;">Memuat data health...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="movement-chart-card data-health-card">
+        <div class="movement-card-title">
+          <div>
+            <h3>Logic & Completeness Checks</h3>
+            <p>Ringkasan track_status, source, benchmark, dan field wajib.</p>
+          </div>
+        </div>
+        <div class="backend-check-grid" id="backend-check-grid">
+          <div class="backend-check-item">Memuat pengecekan...</div>
+        </div>
+      </section>
+    </section>
+
+    <section id="movement-view" class="view-panel" style="display:none;" aria-label="Movement Dashboard">
+      <section class="movement-section">
+        <div class="movement-header">
+          <div>
+            <h2>📈 Movement Dashboard</h2>
+            <p id="movement-range-subtitle">Pergerakan harga Shopee multi-product dari update terakhir.</p>
+          </div>
+          <div class="movement-header-actions">
+            <div class="comparison-control-row compact">
+              <label for="movement-limit-select">Range</label>
+              <select id="movement-limit-select" class="comparison-base-select" onchange="changeMovementLimitPoints(this.value)" aria-label="Pilih range update movement">
+                <option value="7" selected>7 Updates</option>
+                <option value="14">14 Updates</option>
+                <option value="30">30 Updates</option>
+              </select>
+            </div>
+            <div class="comparison-control-row compact">
+              <label for="movement-comparison-base-select">Compare vs</label>
+              <select id="movement-comparison-base-select" class="comparison-base-select" onchange="changeComparisonBase(this.value)" aria-label="Pilih benchmark movement comparison"></select>
+            </div>
+            <button class="btn-refresh-movement" onclick="loadMovementDashboard(true)">Refresh</button>
+          </div>
+        </div>
+
+        <div class="filter-chips-wrapper">
+          <div class="filter-chips movement-type-chips" id="movement-type-chips" role="group" aria-label="Filter Type">
+            <div class="chip active">Memuat Type...</div>
+          </div>
+          <div class="filter-chips movement-segment-chips" id="movement-segment-chips" role="group" aria-label="Filter Segment" style="margin-top: 6px;">
+            <div class="chip active">Memuat Segment...</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="movement-kpi-grid" id="movement-kpi-grid">
+        <div class="kpi-card bg-good">
+          <div class="kpi-title">Tracked SKU</div>
+          <div class="kpi-val" id="movement-kpi-total">-</div>
+        </div>
+        <div class="kpi-card bg-blue">
+          <div class="kpi-title">Latest Coverage</div>
+          <div class="kpi-val" id="movement-kpi-coverage">-</div>
+        </div>
+        <div class="kpi-card bg-warn">
+          <div class="kpi-title">Price Up</div>
+          <div class="kpi-val" id="movement-kpi-up">-</div>
+        </div>
+        <div class="kpi-card bg-good">
+          <div class="kpi-title">Price Down</div>
+          <div class="kpi-val" id="movement-kpi-down">-</div>
+        </div>
+        <div class="kpi-card bg-blue">
+          <div class="kpi-title">Avg Movement</div>
+          <div class="kpi-val" id="movement-kpi-avg">-</div>
+        </div>
+      </section>
+
+      <section class="movement-chart-card">
+        <div class="movement-card-title">
+          <div>
+            <h3 id="movement-comparison-title">Channel Comparison vs Shopee</h3>
+            <p id="movement-comparison-subtitle">Posisi harga channel aktif dibanding Shopee untuk SKU di filter ini.</p>
+          </div>
+        </div>
+        <div class="movement-table-wrapper comparison-dashboard-wrapper">
+          <table class="movement-table comparison-dashboard-table">
+            <thead>
+              <tr>
+                <th>Channel</th>
+                <th>Valid</th>
+                <th id="movement-comparison-cheaper-head">Shopee Lebih Murah</th>
+                <th id="movement-comparison-expensive-head">Shopee Lebih Mahal</th>
+                <th>Sama</th>
+                <th>Avg Gap</th>
+                <th>Posisi</th>
+              </tr>
+            </thead>
+            <tbody id="movement-comparison-body">
+              <tr><td colspan="7" style="text-align:center;">Buka tab Movement untuk memuat comparison.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="movement-chart-card">
+        <div class="movement-card-title">
+          <div>
+            <h3>Shopee Price Movement</h3>
+            <p>Jumlah SKU naik, turun, atau sama berdasarkan harga Shopee di setiap update.</p>
+          </div>
+          <span id="movement-generated-at"></span>
+        </div>
+        <div class="movement-chart-wrapper">
+          <canvas id="movementChartCanvas"></canvas>
+          <div id="movement-chart-empty" class="movement-empty" style="display:none;">Butuh minimal 2 update point untuk menghitung movement.</div>
+        </div>
+      </section>
+
+      <section class="movement-chart-card">
+        <div class="movement-card-title">
+          <div>
+            <h3>Average Shopee Price</h3>
+            <p>Rata-rata harga Shopee untuk SKU aktif di filter ini. Tabel comparison tetap mengikuti pilihan Compare vs.</p>
+          </div>
+        </div>
+        <div class="movement-chart-wrapper small">
+          <canvas id="avgPriceChartCanvas"></canvas>
+          <div id="avg-price-chart-empty" class="movement-empty" style="display:none;">Data average price belum tersedia.</div>
+        </div>
+      </section>
+
+      <section class="movement-section">
+        <div class="movement-table-controls">
+          <div class="search-wrapper movement-search-wrapper">
+            <span class="search-icon">🔍</span>
+            <input type="text" id="movement-search-input" class="search-input" placeholder="Cari SKU, nama, segment..." oninput="filterMovementSearch(this.value)">
+          </div>
+          <select id="movement-sort-select" class="movement-sort-select" onchange="sortMovementRows(this.value)">
+            <option value="largest">Latest movement (Largest)</option>
+            <option value="seven-point">Range movement (Largest)</option>
+            <option value="benchmark-gap">Benchmark gap (Largest)</option>
+            <option value="up">Price up</option>
+            <option value="down">Price down</option>
+            <option value="latest-high">Latest price high</option>
+            <option value="name-asc">Name (A-Z)</option>
+          </select>
+          <button type="button" class="btn-export-csv" onclick="exportMovementCsv()">Export CSV</button>
+        </div>
+        <div class="movement-table-wrapper">
+          <table class="movement-table">
+            <thead>
+              <tr>
+                <th>SKU</th>
+                <th>Name</th>
+                <th>Type</th>
+                <th>Segment</th>
+                <th>7 Data</th>
+                <th>Previous</th>
+                <th>Latest</th>
+                <th>Latest Movement</th>
+                <th>7-Point Movement</th>
+              </tr>
+            </thead>
+            <tbody id="movement-table-body">
+              <tr><td colspan="9" style="text-align:center;">Buka tab Movement untuk memuat data.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <!-- Sticky Bottom Actions -->
+  <footer class="bottom-bar" id="bottom-bar">
+    <div class="bottom-bar-content">
+      <button class="btn-run-flow" id="btn-run-flow" onclick="confirmRunFlow()" disabled>
+        <span>Jalankan Daily Flow</span>
+      </button>
+    </div>
+  </footer>
+
+  <!-- Modal Dialog -->
+  <div class="modal-overlay" id="modal-overlay">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-spinner" id="modal-spinner"></div>
+      <div class="modal-icon-success" id="modal-icon-success">✓</div>
+      <h2 class="modal-title" id="modal-title">Jalankan Daily Archiving?</h2>
+      <div class="modal-body" id="modal-body">
+        Apakah Anda yakin ingin menyimpan seluruh harga hari ini ke NPD Historical dan membuat data Scorecard Pivot harian?
+      </div>
+      <div class="modal-buttons">
+        <button class="btn-modal btn-modal-cancel" id="btn-modal-cancel" onclick="closeModal()">Batal</button>
+        <button class="btn-modal btn-modal-confirm" id="btn-modal-confirm">Ya, Jalankan</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Details Modal Dialog -->
+  <div class="modal-overlay" id="details-modal-overlay" style="display: none;">
+    <div class="modal modal-details" role="dialog" aria-modal="true" aria-labelledby="details-modal-title" style="max-width: 600px; width: 90%; max-height: 90vh; overflow-y: auto;">
+      <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); padding-bottom: 12px; margin-bottom: 16px;">
+        <h2 class="modal-title" id="details-modal-title" style="margin: 0; font-size: 18px; font-weight: 700; color: var(--text-primary);">Detail Produk</h2>
+        <span onclick="closeDetailsModal()" style="cursor: pointer; font-size: 20px; color: var(--text-secondary); transition: color 0.2s; font-weight: bold;" onmouseover="this.style.color='#ef4444'" onmouseout="this.style.color='var(--text-secondary)'">✕</span>
+      </div>
+      <div class="modal-body" id="details-modal-body" style="text-align: left; padding: 0;">
+        <!-- Modal content will be generated dynamically -->
+      </div>
+      <div style="margin-top: 20px; text-align: right; border-top: 1px solid var(--border-color); padding-top: 12px;">
+        <button class="btn-modal btn-modal-cancel" onclick="closeDetailsModal()">Tutup</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SKU Management Modal Dialog (Item 7) -->
+  <div class="modal-overlay" id="sku-modal-overlay" style="display: none;">
+    <div class="modal modal-details" role="dialog" aria-modal="true" aria-labelledby="sku-modal-title" style="max-width: 650px; width: 92%; max-height: 90vh; overflow-y: auto;">
+      <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); padding-bottom: 12px; margin-bottom: 16px;">
+        <h2 class="modal-title" id="sku-modal-title" style="margin: 0; font-size: 18px; font-weight: 700; color: var(--text-primary);">⚙️ Kelola Tracking SKU</h2>
+        <span onclick="closeSkuModal()" style="cursor: pointer; font-size: 20px; color: var(--text-secondary); font-weight: bold;">✕</span>
+      </div>
+      
+      <!-- Quick Add New SKU Form -->
+      <div class="sku-add-card" style="background: var(--bg-card); padding: 12px; border-radius: 8px; border: 1px solid var(--border-color); margin-bottom: 16px;">
+        <h4 style="margin: 0 0 8px 0; font-size: 13px; color: var(--accent-green);">+ Tambah SKU Baru</h4>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <input type="text" id="new-sku-type" placeholder="Type (misal Cleanser)" style="flex: 1; min-width: 100px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border-color); background: var(--bg-main); color: var(--text-primary); font-size: 12px;">
+          <input type="text" id="new-sku-code" placeholder="Kode SKU" style="flex: 1; min-width: 100px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border-color); background: var(--bg-main); color: var(--text-primary); font-size: 12px;">
+          <input type="text" id="new-sku-link" placeholder="Link Shopee (opsional)" style="flex: 2; min-width: 140px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border-color); background: var(--bg-main); color: var(--text-primary); font-size: 12px;">
+          <button type="button" class="btn-primary" onclick="submitAddNewSku()" style="padding: 6px 12px; font-size: 12px; border-radius: 6px; border: none; background: var(--accent-green); color: white; cursor: pointer; font-weight: 600;">Tambah</button>
+        </div>
+      </div>
+
+      <!-- SKU List Table -->
+      <div id="sku-modal-loading" style="text-align: center; padding: 20px; color: var(--text-secondary);">Memuat daftar SKU...</div>
+      <div class="sku-table-wrapper" id="sku-modal-content" style="display: none; max-height: 50vh; overflow-y: auto;">
+        <table class="summary-table" style="width: 100%; font-size: 12px;">
+          <thead>
+            <tr>
+              <th>Type</th>
+              <th>SKU</th>
+              <th>Nama Product</th>
+              <th>Tracking Status</th>
+            </tr>
+          </thead>
+          <tbody id="sku-modal-tbody"></tbody>
+        </table>
+      </div>
+
+      <div style="margin-top: 16px; text-align: right; border-top: 1px solid var(--border-color); padding-top: 12px;">
+        <button class="btn-modal btn-modal-cancel" onclick="closeSkuModal()">Selesai</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Group Price Confirmation Modal Dialog -->
+  <div class="modal-overlay" id="group-price-modal-overlay" style="display: none;">
+    <div class="modal modal-details" role="dialog" aria-modal="true" aria-labelledby="group-price-modal-title" style="max-width: 480px; width: 90%;">
+      <div style="text-align: center; margin-bottom: 16px;">
+        <div style="font-size: 36px; margin-bottom: 8px;">🏷️</div>
+        <h3 class="modal-title" id="group-price-modal-title" style="font-size: 18px; font-weight: 700; color: var(--text-primary);">Konfirmasi Update Harga Grup</h3>
+        <div id="group-price-modal-subtitle" style="font-size: 12px; color: var(--accent-orange); font-weight: 600; margin-top: 4px;"></div>
+      </div>
+      <div class="modal-body" id="group-price-modal-body" style="text-align: left; background: var(--bg-input); padding: 14px; border-radius: 10px; border: 1px solid var(--border-color); font-size: 13px; line-height: 1.6; margin-bottom: 20px; color: var(--text-primary);">
+        <!-- Modal content generated dynamically -->
+      </div>
+      <div class="modal-buttons-stacked" style="display: flex; flex-direction: column; gap: 10px;">
+        <button type="button" class="btn-modal btn-modal-confirm" id="btn-group-same" style="background: var(--accent-green); color: white; padding: 12px; font-weight: 700; border-radius: 10px; cursor: pointer; border: none; font-size: 13.5px; transition: all 0.2s ease;">
+          ✓ Ya, Sama untuk Semua SKU (1 Grup)
+        </button>
+        <button type="button" class="btn-modal" id="btn-group-different" style="background: #3b82f6; color: white; padding: 12px; font-weight: 700; border-radius: 10px; cursor: pointer; border: none; font-size: 13.5px; transition: all 0.2s ease;">
+          👤 Tidak, Hanya untuk SKU Ini
+        </button>
+        <button type="button" class="btn-modal btn-modal-cancel" id="btn-group-cancel" onclick="closeGroupPriceModal(true)" style="padding: 10px; border-radius: 10px; margin-top: 2px;">
+          Batal
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <?!= HtmlService.createHtmlOutputFromFile("JavaScript").getContent(); ?>
+</body>
+</html>

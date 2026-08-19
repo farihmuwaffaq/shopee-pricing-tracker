@@ -1,0 +1,2276 @@
+<script>
+  // Global Cache
+  let allProducts = [];
+  const expandedSkus = new Set();
+  let currentSegmentFilter = "ALL";
+  let currentStatusFilter = "ALL";
+  let currentSearchQuery = "";
+  let currentView = "products";
+  let currentComparisonBase = "shopee";
+  let currentDetailsSku = "";
+  let currentLayoutMode = "";
+  let movementState = {
+    loaded: false,
+    loading: false,
+    selectedTypes: [],
+    availableTypes: [],
+    selectedSegments: [],
+    availableSegments: [],
+    limitPoints: 7,
+    data: null,
+    searchQuery: "",
+    sortMode: "largest"
+  };
+  let movementChartInstance = null;
+  let avgPriceChartInstance = null;
+  const PRICE_BENCHMARKS = [
+    { key: "shopee", displayName: "Shopee", priceField: "priceShopee" },
+    { key: "watson", displayName: "Watsons", priceField: "priceWatson", sourceField: "watsonSource" },
+    { key: "guardian", displayName: "Guardian", priceField: "priceGuardian", sourceField: "guardianSource" },
+    { key: "sociolla", displayName: "Sociolla", priceField: "priceSociolla", sourceField: "sociollaSource" },
+    { key: "srp", displayName: "SRP", priceField: "priceSrp" }
+  ];
+  const COMPARISON_CHANNELS = PRICE_BENCHMARKS.filter(channel => channel.key !== "shopee");
+  
+  function getAppDateTypeInfo(dateInput) {
+    let dt = null;
+    if (dateInput instanceof Date) {
+      dt = dateInput;
+    } else if (typeof dateInput === "string" && dateInput.trim()) {
+      const str = dateInput.trim();
+      if (str.includes("-")) {
+        const parts = str.split("-");
+        if (parts.length === 3) dt = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+      } else if (str.includes("/")) {
+        const parts = str.split("/");
+        if (parts.length === 3) dt = new Date(parseInt(parts[2], 10), parseInt(parts[0], 10) - 1, parseInt(parts[1], 10));
+      } else {
+        dt = new Date(str);
+      }
+    }
+    if (!dt || isNaN(dt.getTime())) dt = new Date();
+
+    const dayOfWeek = dt.getDay();
+    const dayOfMonth = dt.getDate();
+    const month = dt.getMonth() + 1;
+
+    const isWeekend = (dayOfWeek === 0 || dayOfWeek === 6);
+    const isPayday = (dayOfMonth >= 25 && dayOfMonth <= 31) || (dayOfMonth >= 1 && dayOfMonth <= 2);
+    const isDoubleDate = (dayOfMonth === month);
+
+    let typeKey = "WEEKDAY";
+    let label = "Weekday Normal";
+    let badgeClass = "badge-weekday";
+
+    if (isDoubleDate) {
+      typeKey = "DOUBLE_DATE";
+      label = "Double Date (" + dayOfMonth + "." + month + ")";
+      badgeClass = "badge-campaign";
+    } else if (isPayday) {
+      typeKey = "PAYDAY";
+      label = "Payday Promo";
+      badgeClass = "badge-payday";
+    } else if (isWeekend) {
+      typeKey = "WEEKEND";
+      label = "Weekend Promo";
+      badgeClass = "badge-weekend";
+    }
+
+    return { dateStr: dt.toISOString().split("T")[0], isWeekend, isPayday, isDoubleDate, typeKey, label, badgeClass };
+  }
+
+  // Initialize
+  document.addEventListener("DOMContentLoaded", () => {
+    setupLayoutMode();
+    loadProducts();
+    loadSummaryStats();
+    setupFilters();
+    setupComparisonControls();
+    setupModal();
+    setupInitialView();
+  });
+  
+  function loadProducts() {
+    showLoadingState();
+    google.script.run
+      .withSuccessHandler(products => {
+        allProducts = products;
+        renderFilterChips();
+        renderLiveSummaryStats();
+        renderDynamicSummaryComparison();
+        renderBackendHealthStats();
+        renderProductList();
+        checkAndDisplayAnomalies();
+      })
+      .withFailureHandler(err => {
+        showErrorState("Gagal memuat produk: " + err.toString());
+      })
+      .getNpdWorkingProducts();
+  }
+  
+  function showLoadingState() {
+    const listEl = document.getElementById("product-list");
+    listEl.innerHTML = `
+      <div class="empty-state pulsing">
+        <div class="empty-state-icon">⏳</div>
+        <p>Memuat produk Skintific...</p>
+      </div>
+    `;
+    document.getElementById("btn-run-flow").disabled = true;
+  }
+  
+  function showErrorState(msg) {
+    const listEl = document.getElementById("product-list");
+    listEl.innerHTML = `
+      <div class="empty-state" style="color: #ef4444;">
+        <div class="empty-state-icon">❌</div>
+        <p>${msg}</p>
+        <button class="btn-shopee" style="margin: 16px auto 0;" onclick="loadProducts()">Coba Lagi</button>
+      </div>
+    `;
+  }
+  
+  function setupFilters() {
+    const searchInput = document.getElementById("search-input");
+    searchInput.addEventListener("input", (e) => {
+      currentSearchQuery = e.target.value.toLowerCase().trim();
+      document.getElementById("search-clear").style.display = currentSearchQuery !== "" ? "block" : "none";
+      renderProductList();
+    });
+  }
+  
+  function clearSearch() {
+    const input = document.getElementById("search-input");
+    input.value = "";
+    currentSearchQuery = "";
+    document.getElementById("search-clear").style.display = "none";
+    renderProductList();
+  }
+  
+  function highlightMatch(text, query) {
+    if (!query) return text;
+    // Escape special regex chars
+    const escQuery = query.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+    const reg = new RegExp(`(${escQuery})`, 'gi');
+    return text.replace(reg, '<span class="highlight-match">$1</span>');
+  }
+
+  function checkIsUpdatedToday(lastUpdatedStr, todayStr) {
+    if (!lastUpdatedStr) return false;
+    const str = String(lastUpdatedStr).trim();
+    if (str === "") return false;
+    
+    // Extract YYYY-MM-DD from strings like '2026-07-18 12:00:00' or ISO strings
+    const match = str.match(/^(\d{4})[./-](\d{2})[./-](\d{2})/);
+    if (match) {
+      return `${match[1]}-${match[2]}-${match[3]}` === todayStr;
+    }
+    
+    // Convert Sheets/Excel date serial number (e.g. 46221 is 18 Jul 2026)
+    const num = Number(str);
+    if (!isNaN(num) && num > 40000 && num < 60000) {
+      const date = new Date((num - 25569) * 86400 * 1000);
+      const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' });
+      return formatter.format(date) === todayStr;
+    }
+    
+    return str.includes(todayStr);
+  }
+
+  function getDefaultLayoutMode() {
+    try {
+      const saved = localStorage.getItem("pricingTrackerLayoutMode");
+      if (saved === "mobile" || saved === "desktop") return saved;
+    } catch (e) {
+      // localStorage can be unavailable in some embedded contexts.
+    }
+    return window.matchMedia && window.matchMedia("(min-width: 900px)").matches ? "desktop" : "mobile";
+  }
+
+  function setupLayoutMode() {
+    currentLayoutMode = getDefaultLayoutMode();
+    applyLayoutMode(currentLayoutMode);
+  }
+
+  function changeLayoutMode(mode) {
+    currentLayoutMode = mode === "desktop" ? "desktop" : "mobile";
+    try {
+      localStorage.setItem("pricingTrackerLayoutMode", currentLayoutMode);
+    } catch (e) {
+      // Ignore storage failures; the selected mode still applies this session.
+    }
+    applyLayoutMode(currentLayoutMode);
+  }
+
+  function applyLayoutMode(mode) {
+    const selectedMode = mode === "desktop" ? "desktop" : "mobile";
+    document.body.classList.toggle("layout-desktop", selectedMode === "desktop");
+    document.body.classList.toggle("layout-mobile", selectedMode === "mobile");
+    const btnMobile = document.getElementById("layout-btn-mobile");
+    const btnDesktop = document.getElementById("layout-btn-desktop");
+    if (btnMobile) btnMobile.classList.toggle("active", selectedMode === "mobile");
+    if (btnDesktop) btnDesktop.classList.toggle("active", selectedMode === "desktop");
+  }
+  
+  function renderFilterChips() {
+    const segments = new Set();
+    allProducts.forEach(p => {
+      if (p.segment) segments.add(p.segment);
+    });
+    
+    const sortedSegments = Array.from(segments).sort();
+    const chipsContainer = document.getElementById("filter-chips");
+    
+    let html = `<div class="chip ${currentSegmentFilter === 'ALL' ? 'active' : ''}" onclick="filterSegment('ALL')">ALL</div>`;
+    sortedSegments.forEach(seg => {
+      html += `<div class="chip ${currentSegmentFilter === seg ? 'active' : ''}" onclick="filterSegment('${seg}')">${seg}</div>`;
+    });
+    
+    chipsContainer.innerHTML = html;
+  }
+  
+  function filterSegment(segment) {
+    currentSegmentFilter = segment;
+    renderFilterChips();
+    renderProductList();
+  }
+  
+  function filterStatus(status) {
+    currentStatusFilter = status;
+    document.getElementById("chip-status-all").classList.toggle("active", status === "ALL");
+    document.getElementById("chip-status-pending").classList.toggle("active", status === "PENDING");
+    document.getElementById("chip-status-updated").classList.toggle("active", status === "UPDATED");
+    renderProductList();
+  }
+
+  function setupComparisonControls() {
+    const productSelect = document.getElementById("comparison-base-select");
+    const movementSelect = document.getElementById("movement-comparison-base-select");
+    const optionsHtml = PRICE_BENCHMARKS
+      .map(channel => `<option value="${channel.key}">${movementEscapeHtml(channel.displayName)}</option>`)
+      .join("");
+
+    [productSelect, movementSelect].forEach(select => {
+      if (!select) return;
+      select.innerHTML = optionsHtml;
+      select.value = currentComparisonBase;
+    });
+    updateComparisonCopy();
+  }
+
+  function getComparisonBenchmark() {
+    return PRICE_BENCHMARKS.find(channel => channel.key === currentComparisonBase) || PRICE_BENCHMARKS[0];
+  }
+
+  function getPriceNumber(value) {
+    const number = Number(value);
+    return !isNaN(number) && number > 0 ? number : "";
+  }
+
+  function isComparisonSourceAvailable(channel, source) {
+    if (!channel || !channel.sourceField) return true;
+    const text = String(source || "").toLowerCase();
+    if (text.trim() === "" || text === "no source") return false;
+    return !(
+      text.includes("product belum tersedia") ||
+      text.includes("belum tersedia di channel") ||
+      text.includes("tidak ditemukan") ||
+      text.includes("not found") ||
+      text.includes("not available") ||
+      text.includes("unavailable") ||
+      text.includes("not listed")
+    );
+  }
+
+  function changeComparisonBase(value) {
+    currentComparisonBase = PRICE_BENCHMARKS.some(channel => channel.key === value) ? value : "shopee";
+    const productSelect = document.getElementById("comparison-base-select");
+    const movementSelect = document.getElementById("movement-comparison-base-select");
+    if (productSelect) productSelect.value = currentComparisonBase;
+    if (movementSelect) movementSelect.value = currentComparisonBase;
+
+    updateComparisonCopy();
+    renderDynamicSummaryComparison();
+    renderBackendHealthStats();
+    renderProductList();
+
+    if (currentDetailsSku) {
+      const modalBody = document.getElementById("details-modal-body");
+      if (modalBody && document.getElementById("details-modal-overlay").style.display === "flex") {
+        openDetailsModal(currentDetailsSku);
+      }
+    }
+
+    if (currentView === "movement") {
+      movementState.loaded = false;
+      loadMovementDashboard(true);
+    }
+  }
+
+  function updateComparisonCopy() {
+    const benchmark = getComparisonBenchmark();
+    const label = benchmark.displayName;
+    const ids = {
+      "movement-comparison-title": `Channel Comparison vs ${label}`,
+      "movement-comparison-subtitle": `Posisi harga channel aktif dibanding ${label} untuk SKU di filter ini.`,
+      "movement-comparison-cheaper-head": `▼ Lebih Murah`,
+      "movement-comparison-expensive-head": `▲ Lebih Mahal`,
+      "summary-comparison-cheaper-head": `▼ Lebih Murah`,
+      "summary-comparison-expensive-head": `▲ Lebih Mahal`
+    };
+    Object.keys(ids).forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.innerText = ids[id];
+    });
+  }
+
+  function normalizeProductComparisons(product) {
+    const benchmark = getComparisonBenchmark();
+    const benchmarkPrice = getPriceNumber(product[benchmark.priceField]);
+    const benchmarkSource = product[benchmark.sourceField] || "";
+    const benchmarkValid = benchmarkPrice !== "" && isComparisonSourceAvailable(benchmark, benchmarkSource);
+
+    return PRICE_BENCHMARKS.filter(channel => channel.key !== benchmark.key).map(channel => {
+      const price = getPriceNumber(product[channel.priceField]);
+      const source = product[channel.sourceField] || "";
+      const priceValid = price !== "" && isComparisonSourceAvailable(channel, source);
+
+      if (!benchmarkValid) {
+        return {
+          key: channel.key,
+          displayName: channel.displayName,
+          price: priceValid ? price : "",
+          source,
+          gapRp: "",
+          gapPct: "",
+          status: "unavailable",
+          statusLabel: "Data belum tersedia"
+        };
+      }
+
+      if (!priceValid) {
+        return {
+          key: channel.key,
+          displayName: channel.displayName,
+          price: "",
+          source,
+          gapRp: "",
+          gapPct: "",
+          status: "unavailable",
+          statusLabel: "Data belum tersedia"
+        };
+      }
+
+      const gap = price - benchmarkPrice;
+      const pct = benchmarkPrice === 0 ? "" : gap / benchmarkPrice;
+      let status = "same";
+      let statusLabel = "Harga sama";
+      if (gap > 0) {
+        status = "benchmark_cheaper";
+        statusLabel = `${benchmark.displayName} lebih murah`;
+      } else if (gap < 0) {
+        status = "benchmark_more_expensive";
+        statusLabel = `${benchmark.displayName} lebih mahal`;
+      }
+
+      return {
+        key: channel.key,
+        displayName: channel.displayName,
+        price,
+        source,
+        gapRp: gap,
+        gapPct: pct,
+        status,
+        statusLabel
+      };
+    });
+  }
+
+  function refreshProductComparisons(product) {
+    if (!product) return;
+    const updated = {};
+    normalizeProductComparisons(product).forEach(comp => {
+      updated[comp.key] = comp;
+    });
+    product.comparisons = updated;
+  }
+
+  function renderComparisonGrid(product, options) {
+    const mode = options && options.mode ? options.mode : "card";
+    const benchmark = getComparisonBenchmark();
+    const benchmarkPrice = getPriceNumber(product[benchmark.priceField]);
+    const benchmarkSource = product[benchmark.sourceField] || "";
+    const benchmarkAvailable = benchmarkPrice !== "" && isComparisonSourceAvailable(benchmark, benchmarkSource);
+    const benchmarkPriceHtml = benchmarkAvailable ? movementFormatCurrency(benchmarkPrice) : "Harga belum tersedia";
+    return `
+      <div class="comparison-benchmark-bar">
+        <span>Compare vs ${movementEscapeHtml(benchmark.displayName)}</span>
+        <strong>${benchmarkPriceHtml}</strong>
+      </div>
+      <div class="comparison-grid comparison-grid-${mode}">${normalizeProductComparisons(product).map(comp => renderComparisonItem(comp, mode)).join("")}</div>
+    `;
+  }
+
+  function renderComparisonItem(comp, mode) {
+    const statusClass = comp.status || "unavailable";
+    const priceHtml = comp.price ? movementFormatCurrency(comp.price) : "-";
+    const statusShort = comp.status === "benchmark_cheaper"
+      ? "▲ Lebih mahal"
+      : comp.status === "benchmark_more_expensive"
+        ? "▼ Lebih murah"
+        : comp.status === "same"
+          ? "Sama"
+          : "Belum tersedia";
+    const gapHtml = typeof comp.gapRp === "number" && !isNaN(comp.gapRp)
+      ? `Selisih: ${movementFormatSignedCurrency(comp.gapRp)} (${movementFormatSignedPct(comp.gapPct)})`
+      : "Data belum tersedia";
+    const sourceHtml = mode === "modal" && comp.source
+      ? `<div class="comparison-source">${movementEscapeHtml(comp.source)}</div>`
+      : "";
+
+    return `
+      <div class="comparison-item status-${statusClass}">
+        <div class="comparison-topline">
+          <span class="comparison-channel">${movementEscapeHtml(comp.displayName || "-")}</span>
+          <span class="comparison-status">${movementEscapeHtml(statusShort)}</span>
+        </div>
+        <div class="comparison-meta">
+          <span class="comparison-price">${priceHtml}</span>
+          <span class="comparison-gap">${gapHtml}</span>
+        </div>
+        ${sourceHtml}
+      </div>
+    `;
+  }
+
+  function getFilteredProducts() {
+    const d = new Date();
+    const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' });
+    const todayStr = formatter.format(d);
+    return allProducts.filter(p => {
+      const matchSegment = currentSegmentFilter === "ALL" || p.segment === currentSegmentFilter;
+      const matchSearch = currentSearchQuery === "" ||
+        String(p.name || "").toLowerCase().includes(currentSearchQuery) ||
+        String(p.sku || "").toLowerCase().includes(currentSearchQuery) ||
+        String(p.group || "").toLowerCase().includes(currentSearchQuery);
+      const isUpdated = checkIsUpdatedToday(p.lastUpdated, todayStr);
+      const matchStatus = currentStatusFilter === "ALL" ||
+        (currentStatusFilter === "UPDATED" && isUpdated) ||
+        (currentStatusFilter === "PENDING" && !isUpdated);
+      return matchSegment && matchSearch && matchStatus;
+    });
+  }
+
+  function csvEscape(value) {
+    const text = value === null || value === undefined ? "" : String(value);
+    return '"' + text.replace(/"/g, '""') + '"';
+  }
+
+  function downloadCsv(filename, rows) {
+    const csv = rows.map(row => row.map(csvEscape).join(",")).join("\r\n");
+    const blob = new Blob(["\\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function exportProductListCsv() {
+    const rows = getFilteredProducts();
+    downloadCsv("pricing_tracker_products_" + new Date().toISOString().slice(0, 10) + ".csv", [
+      ["SKU", "Name", "Group", "Segment", "Shopee Price", "Watsons", "Guardian", "Sociolla", "SRP", "Last Updated"],
+      ...rows.map(p => [p.sku, p.name, p.group, p.segment, p.priceShopee, p.priceWatson, p.priceGuardian, p.priceSociolla, p.priceSrp, p.lastUpdated])
+    ]);
+  }
+
+  function exportMovementCsv() {
+    const data = movementState.data || {};
+    const rows = (data.productMovements || []).slice();
+    rows.sort((a, b) => compareMovementRows(a, b));
+    const compBase = currentComparisonBase || "shopee";
+    
+    const productBySkuMap = {};
+    (allProducts || []).forEach(p => {
+      if (p.sku) productBySkuMap[p.sku.toLowerCase()] = p;
+    });
+
+    downloadCsv("pricing_tracker_movement_" + new Date().toISOString().slice(0, 10) + ".csv", [
+      [
+        "SKU", "Name", "Group", "Type", "Segment",
+        "Previous Price", "Latest Price", "Latest Movement Abs", "Latest Movement %",
+        "Range Movement Abs", "Range Movement %",
+        "Shopee Price", "Watsons", "Guardian", "Sociolla", "SRP",
+        "Selected Benchmark", "Benchmark Gap Abs", "Benchmark Gap %"
+      ],
+      ...rows.map(row => {
+        const prod = productBySkuMap[(row.sku || "").toLowerCase()] || {};
+        const shopeeP = prod.priceShopee || row.latestPrice || "";
+        const watsonP = prod.priceWatson || "";
+        const guardianP = prod.priceGuardian || "";
+        const sociollaP = prod.priceSociolla || "";
+        const srpP = prod.priceSrp || "";
+        
+        let bmPrice = "";
+        if (compBase === "watson" || compBase === "watsons") bmPrice = watsonP;
+        else if (compBase === "guardian") bmPrice = guardianP;
+        else if (compBase === "sociolla") bmPrice = sociollaP;
+        else if (compBase === "srp") bmPrice = srpP;
+
+        let bmGapAbs = "";
+        let bmGapPct = "";
+        if (typeof shopeeP === "number" && typeof bmPrice === "number" && bmPrice > 0) {
+          bmGapAbs = shopeeP - bmPrice;
+          bmGapPct = ((shopeeP - bmPrice) / bmPrice * 100).toFixed(2) + "%";
+        }
+
+        return [
+          row.sku,
+          row.name,
+          row.group || prod.group || "",
+          (row.types || []).join("; "),
+          row.segment,
+          row.previousPrice,
+          row.latestPrice,
+          row.deltaAbs,
+          row.deltaPct !== undefined && row.deltaPct !== null ? (row.deltaPct * 100).toFixed(2) + "%" : "",
+          row.sevenPointDeltaAbs,
+          row.sevenPointDeltaPct !== undefined && row.sevenPointDeltaPct !== null ? (row.sevenPointDeltaPct * 100).toFixed(2) + "%" : "",
+          shopeeP,
+          watsonP,
+          guardianP,
+          sociollaP,
+          srpP,
+          compBase.toUpperCase(),
+          bmGapAbs,
+          bmGapPct
+        ];
+      })
+    ]);
+  }
+
+  function renderProductList() {
+    const listEl = document.getElementById("product-list");
+    
+    // Determine today's date in Jakarta timezone (YYYY-MM-DD)
+    const d = new Date();
+    const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' });
+    const todayStr = formatter.format(d);
+    
+    // Apply filters
+    const filtered = allProducts.filter(p => {
+      const matchSegment = currentSegmentFilter === "ALL" || p.segment === currentSegmentFilter;
+      const matchSearch = currentSearchQuery === "" || 
+                          p.name.toLowerCase().includes(currentSearchQuery) || 
+                          p.sku.toLowerCase().includes(currentSearchQuery) ||
+                          (p.group && p.group.toLowerCase().includes(currentSearchQuery));
+      
+      const isUpdated = checkIsUpdatedToday(p.lastUpdated, todayStr);
+      const matchStatus = currentStatusFilter === "ALL" || 
+                          (currentStatusFilter === "UPDATED" && isUpdated) ||
+                          (currentStatusFilter === "PENDING" && !isUpdated);
+      return matchSegment && matchSearch && matchStatus;
+    });
+    
+    if (filtered.length === 0) {
+      listEl.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-state-icon">🔍</div>
+          <p>Tidak ada produk yang cocok.</p>
+        </div>
+      `;
+      document.getElementById("btn-run-flow").disabled = true;
+      return;
+    }
+    
+    // Sort products by Category -> Segment -> Subsegment -> Name
+    filtered.sort((a, b) => {
+      const catA = String(a.category || "").toLowerCase();
+      const catB = String(b.category || "").toLowerCase();
+      if (catA !== catB) return catA.localeCompare(catB);
+      
+      const segA = String(a.segment || "").toLowerCase();
+      const segB = String(b.segment || "").toLowerCase();
+      if (segA !== segB) return segA.localeCompare(segB);
+      
+      const subA = String(a.subsegment || "").toLowerCase();
+      const subB = String(b.subsegment || "").toLowerCase();
+      if (subA !== subB) return subA.localeCompare(subB);
+      
+      return String(a.name || "").localeCompare(String(b.name || ""));
+    });
+    
+    let html = "";
+    filtered.forEach(p => {
+      // Setup image thumbnail
+      let imgHtml = "";
+      if (p.imageUrl) {
+        imgHtml = `<img src="${p.imageUrl}" class="product-image" alt="${p.sku}" onerror="this.style.display='none'; this.nextElementSibling.style.display='block';">
+                   <div class="product-image-placeholder" style="display:none;">🧴</div>`;
+      } else {
+        imgHtml = `<div class="product-image-placeholder">🧴</div>`;
+      }
+      
+      const safeSku = p.sku.replace(/[^a-zA-Z0-9_-]/g, "");
+      const formattedPrice = p.priceShopee ? p.priceShopee : "";
+      const isUpdated = checkIsUpdatedToday(p.lastUpdated, todayStr);
+      
+      // Highlight matching search text
+      const highlightedName = highlightMatch(p.name, currentSearchQuery);
+      const highlightedSku = highlightMatch(p.sku, currentSearchQuery);
+      
+      // Badges
+      let badgesHtml = "";
+      if (p.category) {
+        badgesHtml += `<span class="badge badge-category" style="background-color: rgba(99, 102, 241, 0.15); color: #818cf8; border: 1px solid rgba(99, 102, 241, 0.3);">${movementEscapeHtml(p.category)}</span>`;
+      }
+      if (p.segment) {
+        badgesHtml += `<span class="badge badge-segment">${movementEscapeHtml(p.segment)}</span>`;
+      }
+      if (p.subsegment) {
+        badgesHtml += `<span class="badge badge-subsegment" style="background-color: rgba(236, 72, 153, 0.15); color: #f472b6; border: 1px solid rgba(236, 72, 153, 0.3);">${movementEscapeHtml(p.subsegment)}</span>`;
+      }
+      if (p.isi) {
+        badgesHtml += `<span class="badge badge-isi">${movementEscapeHtml(p.isi)}</span>`;
+      }
+      if (p.group && p.group !== p.sku) {
+        badgesHtml += `<span class="badge badge-group" title="Group: ${movementEscapeHtml(p.group)}">Group: ${movementEscapeHtml(p.group)}</span>`;
+      }
+      
+      // Progress Badge
+      if (isUpdated) {
+        badgesHtml += `<span class="badge badge-status-updated">✅ Terupdate</span>`;
+      } else {
+        badgesHtml += `<span class="badge badge-status-pending">⏳ Belum Diupdate</span>`;
+      }
+      
+      // Verify Checkmark Button
+      let verifyBtnHtml = "";
+      if (!isUpdated) {
+        // Only show verify button if we have a price to confirm
+        const clickAction = `savePrice('${p.group || ''}', '${p.sku}', '${formattedPrice}')`;
+        verifyBtnHtml = `<button class="btn-verify" id="verify-${safeSku}" onclick="event.stopPropagation(); ${clickAction}" title="Konfirmasi Harga Sesuai" ${formattedPrice === "" ? "disabled style='opacity:0.3; cursor:not-allowed;'" : ""}>✓</button>`;
+      } else {
+        verifyBtnHtml = `<button class="btn-verify verified" disabled title="Sudah Terupdate Hari Ini">✓</button>`;
+      }
+
+      // Delta Badge
+      let deltaHtml = "";
+      if (p.lastArchivedPrice && p.priceShopee) {
+        const delta = p.priceShopee - p.lastArchivedPrice;
+        if (delta !== 0) {
+          const sign = delta > 0 ? "▲" : "▼";
+          const colorClass = delta > 0 ? "delta-up" : "delta-down";
+          deltaHtml = `<span class="delta-badge ${colorClass}" title="vs last archive: Rp ${p.lastArchivedPrice.toLocaleString('id-ID')}">${sign} Rp ${Math.abs(delta).toLocaleString('id-ID')}</span>`;
+        }
+      }
+      
+      const compGridHtml = renderComparisonGrid(p, { mode: "card" });
+      
+      html += `
+        <div class="product-card ${isUpdated ? 'card-updated' : 'card-pending'}" id="card-${safeSku}">
+          <div class="product-info-wrapper" onclick="openDetailsModal('${p.sku}')" style="cursor: pointer;" title="Klik untuk rincian tren harga">
+            <div class="product-image-container">
+              ${imgHtml}
+            </div>
+            <div class="product-details">
+              <div class="product-sku" style="font-size: 11px; font-weight: 700; color: var(--accent-green); margin-bottom: 2px; letter-spacing: 0.5px;">${highlightedSku} ${deltaHtml}</div>
+              <div class="product-name" title="${p.name}">${highlightedName}</div>
+              <div class="badge-container">
+                ${badgesHtml}
+              </div>
+              ${compGridHtml}
+            </div>
+          </div>
+          
+          <div class="card-actions">
+            ${p.linkShopee && p.linkShopee.trim() !== "" && !p.linkShopee.includes("#N/A") && !p.linkShopee.includes("#REF!") ? `
+              <a href="${p.linkShopee}" target="_blank" class="btn-shopee" id="shopee-link-${safeSku}">
+                <span>Buka Shopee</span>
+              </a>
+            ` : `
+              <button class="btn-shopee disabled" disabled title="Link Shopee tidak tersedia" id="shopee-link-${safeSku}">
+                <span>Belum Ada Link</span>
+              </button>
+            `}
+            <div class="price-input-wrapper" onclick="event.stopPropagation()">
+              <span class="price-prefix">Rp</span>
+              <input 
+                type="number" 
+                pattern="[0-9]*"
+                inputmode="numeric"
+                class="price-input" 
+                id="input-${safeSku}" 
+                value="${formattedPrice}" 
+                placeholder="Masukkan Harga Shopee"
+                onchange="savePrice('${p.group || ''}', '${p.sku}', this.value)"
+              >
+              <div class="status-indicator">
+                <span class="indicator-saved" id="saved-${safeSku}">✓</span>
+                <div class="indicator-saving" id="saving-${safeSku}"></div>
+                <span class="indicator-error" id="error-${safeSku}">⚠</span>
+              </div>
+            </div>
+            ${verifyBtnHtml}
+          </div>
+          
+          <div class="edit-other-prices">
+            <button type="button" class="btn-toggle-edit" onclick="event.stopPropagation(); toggleOtherPrices('${safeSku}')">Edit Harga Lainnya</button>
+            <div class="other-prices-grid ${expandedSkus.has(safeSku) ? 'show' : ''}" id="other-prices-${safeSku}">
+              <div class="mini-price-field">
+                <label>Watsons</label>
+                <input type="number" inputmode="numeric" value="${p.priceWatson || ''}" onchange="saveAllPrices('${p.group || ''}', '${p.sku}', { watson: this.value })" />
+              </div>
+              <div class="mini-price-field">
+                <label>Guardian</label>
+                <input type="number" inputmode="numeric" value="${p.priceGuardian || ''}" onchange="saveAllPrices('${p.group || ''}', '${p.sku}', { guardian: this.value })" />
+              </div>
+              <div class="mini-price-field">
+                <label>Sociolla</label>
+                <input type="number" inputmode="numeric" value="${p.priceSociolla || ''}" onchange="saveAllPrices('${p.group || ''}', '${p.sku}', { sociolla: this.value })" />
+              </div>
+              <div class="mini-price-field">
+                <label>SRP</label>
+                <input type="number" inputmode="numeric" value="${p.priceSrp || ''}" onchange="saveAllPrices('${p.group || ''}', '${p.sku}', { srp: this.value })" />
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    });
+    
+    listEl.innerHTML = html;
+    document.getElementById("btn-run-flow").disabled = false;
+    updateProgressBar();
+  }
+  
+  function toggleOtherPrices(safeSku) {
+    const el = document.getElementById('other-prices-' + safeSku);
+    if (el) {
+      el.classList.toggle('show');
+      const isVisible = el.classList.contains('show');
+      if (isVisible) {
+        expandedSkus.add(safeSku);
+      } else {
+        expandedSkus.delete(safeSku);
+      }
+    }
+  }
+
+  let currentGroupPriceContext = null;
+
+  function openGroupPriceModal(config) {
+    currentGroupPriceContext = config;
+    const overlay = document.getElementById("group-price-modal-overlay");
+    const subtitle = document.getElementById("group-price-modal-subtitle");
+    const body = document.getElementById("group-price-modal-body");
+    const btnSame = document.getElementById("btn-group-same");
+    const btnDiff = document.getElementById("btn-group-different");
+    
+    if (!overlay || !body || !btnSame || !btnDiff) return;
+
+    if (subtitle) {
+      subtitle.innerText = `Grup: ${config.group} (${config.groupCount} SKU)`;
+    }
+
+    if (config.type === 'shopee') {
+      const formattedPrice = "Rp " + Number(config.price).toLocaleString("id-ID");
+      body.innerHTML = `
+        <div style="margin-bottom: 8px;">Produk <strong>${movementEscapeHtml(config.sku)}</strong> terdaftar dalam grup <strong>${movementEscapeHtml(config.group)}</strong> (${config.groupCount} SKU).</div>
+        <div style="margin-bottom: 8px; font-weight: 700; color: var(--accent-green);">Harga Baru Shopee: ${formattedPrice}</div>
+        <div>Apakah harga <strong>${formattedPrice}</strong> ini berlaku <strong>sama</strong> untuk seluruh ${config.groupCount} SKU dalam grup ini?</div>
+      `;
+      btnSame.innerHTML = `✓ Ya, Sama untuk Semua SKU (${config.groupCount} SKU)`;
+      btnDiff.innerHTML = `👤 Tidak, Hanya SKU ${movementEscapeHtml(config.sku)}`;
+    } else {
+      const channelList = Object.keys(config.prices)
+        .map(k => `${k.toUpperCase()}: Rp ${Number(config.prices[k]).toLocaleString("id-ID")}`)
+        .join(", ");
+      body.innerHTML = `
+        <div style="margin-bottom: 8px;">Produk <strong>${movementEscapeHtml(config.sku)}</strong> terdaftar dalam grup <strong>${movementEscapeHtml(config.group)}</strong> (${config.groupCount} SKU).</div>
+        <div style="margin-bottom: 8px; font-weight: 700; color: #60a5fa;">Update Harga Channel: ${movementEscapeHtml(channelList)}</div>
+        <div>Apakah update harga ini berlaku <strong>sama</strong> untuk seluruh ${config.groupCount} SKU dalam grup ini?</div>
+      `;
+      btnSame.innerHTML = `✓ Ya, Sama untuk Semua SKU (${config.groupCount} SKU)`;
+      btnDiff.innerHTML = `👤 Tidak, Hanya SKU ${movementEscapeHtml(config.sku)}`;
+    }
+
+    btnSame.onclick = () => confirmGroupPriceChoice(true);
+    btnDiff.onclick = () => confirmGroupPriceChoice(false);
+
+    overlay.style.display = "flex";
+  }
+
+  function confirmGroupPriceChoice(isSame) {
+    const ctx = currentGroupPriceContext;
+    closeGroupPriceModal(false);
+    if (!ctx) return;
+
+    const groupToSave = isSame ? ctx.group : "";
+    if (ctx.type === 'shopee') {
+      savePriceExecute(groupToSave, ctx.sku, ctx.price);
+    } else if (ctx.type === 'all') {
+      saveAllPricesExecute(groupToSave, ctx.sku, ctx.prices);
+    }
+  }
+
+  function closeGroupPriceModal(isCancelled) {
+    const overlay = document.getElementById("group-price-modal-overlay");
+    if (overlay) overlay.style.display = "none";
+    if (isCancelled && currentGroupPriceContext) {
+      renderProductList();
+    }
+    currentGroupPriceContext = null;
+  }
+
+  function saveAllPrices(group, sku, prices) {
+    if (typeof group === "object" && group !== null) {
+      prices = sku;
+      sku = group;
+      group = "";
+    }
+
+    const targetProd = allProducts.find(p => p.sku === sku);
+    const actualGroup = group || (targetProd ? targetProd.group : "");
+    const groupSkus = actualGroup ? allProducts.filter(p => p.group === actualGroup) : [];
+
+    const numericPrices = {};
+    Object.keys(prices || {}).forEach(k => {
+      const v = String(prices[k]).replace(/[^0-9]/g, "");
+      numericPrices[k] = v === "" ? "" : parseInt(v, 10);
+    });
+
+    if (groupSkus.length > 1) {
+      openGroupPriceModal({
+        type: 'all',
+        group: actualGroup,
+        sku: sku,
+        prices: numericPrices,
+        groupCount: groupSkus.length
+      });
+    } else {
+      saveAllPricesExecute("", sku, numericPrices);
+    }
+  }
+
+  function saveAllPricesExecute(group, sku, numericPrices) {
+    const skusToUpdate = group ? allProducts.filter(p => p.group === group).map(p => p.sku) : [sku];
+    if (group) {
+      allProducts.forEach(p => {
+        if (p.group === group) {
+          if (numericPrices.watson !== undefined) p.priceWatson = numericPrices.watson;
+          if (numericPrices.guardian !== undefined) p.priceGuardian = numericPrices.guardian;
+          if (numericPrices.sociolla !== undefined) p.priceSociolla = numericPrices.sociolla;
+          if (numericPrices.srp !== undefined) p.priceSrp = numericPrices.srp;
+          if (numericPrices.shopee !== undefined) p.priceShopee = numericPrices.shopee;
+          refreshProductComparisons(p);
+        }
+      });
+    } else {
+      const target = allProducts.find(p => p.sku === sku);
+      if (target) {
+        if (numericPrices.watson !== undefined) target.priceWatson = numericPrices.watson;
+        if (numericPrices.guardian !== undefined) target.priceGuardian = numericPrices.guardian;
+        if (numericPrices.sociolla !== undefined) target.priceSociolla = numericPrices.sociolla;
+        if (numericPrices.srp !== undefined) target.priceSrp = numericPrices.srp;
+        if (numericPrices.shopee !== undefined) target.priceShopee = numericPrices.shopee;
+        refreshProductComparisons(target);
+      }
+    }
+
+    google.script.run
+      .withSuccessHandler(success => {
+        if (success) {
+          renderProductList();
+        }
+      })
+      .withFailureHandler(err => {
+        console.error("Save all prices failed:", err);
+      })
+      .updateAllPricesForSku(group, sku, numericPrices, skusToUpdate);
+  }
+
+  function savePrice(group, sku, value) {
+    const numericValue = String(value || "").replace(/[^0-9]/g, "");
+    if (numericValue === "") return; // Don't save empty input
+    
+    const parsedPrice = parseInt(numericValue, 10);
+    if (isNaN(parsedPrice)) return;
+
+    const targetProd = allProducts.find(p => p.sku === sku);
+    const actualGroup = group || (targetProd ? targetProd.group : "");
+    const groupSkus = actualGroup ? allProducts.filter(p => p.group === actualGroup) : [];
+
+    if (groupSkus.length > 1) {
+      openGroupPriceModal({
+        type: 'shopee',
+        group: actualGroup,
+        sku: sku,
+        price: parsedPrice,
+        groupCount: groupSkus.length
+      });
+    } else {
+      savePriceExecute("", sku, parsedPrice);
+    }
+  }
+
+  function savePriceExecute(group, sku, parsedPrice) {
+    // Find all SKUs that need to be updated in UI immediately
+    const skusToUpdate = [];
+    if (group) {
+      allProducts.forEach(p => {
+        if (p.group === group) {
+          skusToUpdate.push(p.sku);
+          // Sync value in our local cache
+          p.priceShopee = parsedPrice;
+          refreshProductComparisons(p);
+        }
+      });
+    } else {
+      skusToUpdate.push(sku);
+      const target = allProducts.find(p => p.sku === sku);
+      if (target) {
+        target.priceShopee = parsedPrice;
+        refreshProductComparisons(target);
+      }
+    }
+    
+    // Set UI to saving state for all matching SKUs
+    skusToUpdate.forEach(s => {
+      const safeS = s.replace(/[^a-zA-Z0-9_-]/g, "");
+      const inputEl = document.getElementById("input-" + safeS);
+      if (inputEl) inputEl.value = parsedPrice; // sync input field values
+      
+      showIndicator(safeS, "saving");
+    });
+    
+    // Write to Google Sheet
+    google.script.run
+      .withSuccessHandler(success => {
+        skusToUpdate.forEach(s => {
+          const safeS = s.replace(/[^a-zA-Z0-9_-]/g, "");
+          if (success) {
+            showIndicator(safeS, "saved");
+            // Set update timestamp locally
+            const jktDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+            const target = allProducts.find(p => p.sku === s);
+            if (target) {
+              target.lastUpdated = jktDate;
+              refreshProductComparisons(target);
+            }
+          } else {
+            showIndicator(safeS, "error");
+          }
+        });
+        
+        // Refresh product list UI after a short delay so user sees saved checkmark
+        if (success) {
+          setTimeout(() => {
+            renderProductList();
+          }, 800);
+        }
+      })
+      .withFailureHandler(err => {
+        skusToUpdate.forEach(s => {
+          const safeS = s.replace(/[^a-zA-Z0-9_-]/g, "");
+          showIndicator(safeS, "error");
+        });
+        console.error("Save price failed:", err);
+      })
+      .updateShopeePriceForGroup(group, sku, parsedPrice, skusToUpdate);
+  }
+  
+  function showIndicator(safeSku, state) {
+    const savedEl = document.getElementById("saved-" + safeSku);
+    const savingEl = document.getElementById("saving-" + safeSku);
+    const errorEl = document.getElementById("error-" + safeSku);
+    
+    if (!savedEl || !savingEl || !errorEl) return;
+    
+    savedEl.style.display = "none";
+    savingEl.style.display = "none";
+    errorEl.style.display = "none";
+    
+    if (state === "saved") {
+      savedEl.style.display = "block";
+      // Clear saved tick after 3 seconds
+      setTimeout(() => {
+        savedEl.style.display = "none";
+      }, 3000);
+    } else if (state === "saving") {
+      savingEl.style.display = "block";
+    } else if (state === "error") {
+      errorEl.style.display = "block";
+    }
+  }
+  
+  // Modal Actions
+  function setupModal() {
+    const overlay = document.getElementById("modal-overlay");
+    if (overlay) {
+      overlay.addEventListener("click", (e) => {
+        if (e.target === overlay) {
+          closeModal();
+        }
+      });
+    }
+    const groupOverlay = document.getElementById("group-price-modal-overlay");
+    if (groupOverlay) {
+      groupOverlay.addEventListener("click", (e) => {
+        if (e.target === groupOverlay) {
+          closeGroupPriceModal(true);
+        }
+      });
+    }
+  }
+  
+  function confirmRunFlow() {
+    const overlay = document.getElementById("modal-overlay");
+    const title = document.getElementById("modal-title");
+    const body = document.getElementById("modal-body");
+    const spinner = document.getElementById("modal-spinner");
+    const successIcon = document.getElementById("modal-icon-success");
+    const confirmBtn = document.getElementById("btn-modal-confirm");
+    const cancelBtn = document.getElementById("btn-modal-cancel");
+    
+    // Initial State
+    title.innerText = "Jalankan Daily Archiving?";
+    body.innerText = "Apakah Anda yakin ingin menyimpan seluruh harga hari ini ke NPD Historical dan membuat data Scorecard Pivot harian?";
+    spinner.style.display = "none";
+    successIcon.style.display = "none";
+    confirmBtn.style.display = "block";
+    cancelBtn.style.display = "block";
+    cancelBtn.innerText = "Batal";
+    
+    confirmBtn.onclick = () => {
+      // Trigger execution state
+      title.innerText = "Menjalankan Daily Flow...";
+      body.innerText = "Proses ini menyimpan data snapshot ke NPD Historical, menyusun rekapitulasi, dan memperbarui visual dashboard NPD Daily. Harap tunggu sebentar.";
+      confirmBtn.style.display = "none";
+      cancelBtn.style.display = "none";
+      spinner.style.display = "block";
+      
+      google.script.run
+        .withSuccessHandler(result => {
+          spinner.style.display = "none";
+          if (result.success) {
+            successIcon.style.display = "block";
+            title.innerText = "Berhasil!";
+            body.innerText = result.message || "Daily archiving flow selesai dijalankan.";
+            cancelBtn.style.display = "block";
+            cancelBtn.innerText = "Tutup";
+            loadSummaryStats();
+          } else {
+            title.innerText = "Gagal Menjalankan Flow";
+            body.innerText = "Terjadi error:\n" + result.message;
+            cancelBtn.style.display = "block";
+            cancelBtn.innerText = "Tutup";
+          }
+        })
+        .withFailureHandler(err => {
+          spinner.style.display = "none";
+          title.innerText = "Terjadi Error";
+          body.innerText = "Koneksi terputus atau terjadi kesalahan sistem:\n" + err.toString();
+          cancelBtn.style.display = "block";
+          cancelBtn.innerText = "Tutup";
+        })
+        .runDailyFlowFromWebApp();
+    };
+    
+    overlay.style.display = "flex";
+  }
+  
+  function closeModal() {
+    document.getElementById("modal-overlay").style.display = "none";
+  }
+
+  function loadSummaryStats() {
+    google.script.run
+      .withSuccessHandler(stats => {
+        if (!stats) {
+          if (allProducts.length > 0) renderLiveSummaryStats();
+          return;
+        }
+        
+        let updateText = "Hari Ini";
+        if (stats.updateDate) {
+          // If it is just a day number or invalid date, parse cleanly
+          const raw = String(stats.updateDate).trim();
+          if (raw.length > 2) {
+            updateText = raw;
+          } else {
+            const d = new Date();
+            const months = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+            updateText = `${raw} ${months[d.getMonth()]} ${d.getFullYear()}`;
+          }
+        }
+        document.getElementById("summary-date").innerText = "Update: " + updateText;
+        
+        if (allProducts.length > 0) {
+          renderLiveSummaryStats();
+          renderDynamicSummaryComparison();
+          document.getElementById("summary-section").style.display = "block";
+          return;
+        }
+
+        // Fallback code when no products are loaded (empty state loading)
+        document.getElementById("kpi-total-skus").innerText = "-";
+        document.getElementById("kpi-undercut").innerText = "-";
+        document.getElementById("kpi-cheapest-channel").innerText = "-";
+        document.getElementById("kpi-expensive-channel").innerText = "-";
+        
+        const tbody = document.getElementById("summary-table-body");
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;">Memuat ringkasan...</td></tr>`;
+        document.getElementById("summary-section").style.display = "block";
+      })
+      .withFailureHandler(err => {
+        console.error("Failed to load summary stats:", err);
+        if (allProducts.length > 0) renderLiveSummaryStats();
+      })
+      .getNpdSummaryStats();
+  }
+  
+  function formatCov_(sc) {
+    if (sc.coverage !== null && sc.coverage !== undefined && sc.coverage !== "") {
+      return (sc.coverage * 100).toFixed(0) + "%";
+    }
+    return sc.value ? sc.value : "-";
+  }
+
+  function buildLiveSummaryStats(products) {
+    const list = Array.isArray(products) ? products : [];
+    const total = list.length;
+    
+    // Valid count helpers
+    const hasPrice = (p, field) => {
+      const val = getPriceNumber(p[field]);
+      return val !== "" && val > 0;
+    };
+    
+    // Coverage counts
+    const covCounts = {
+      shopee: list.filter(p => hasPrice(p, "priceShopee")).length,
+      watson: list.filter(p => hasPrice(p, "priceWatson")).length,
+      guardian: list.filter(p => hasPrice(p, "priceGuardian")).length,
+      sociolla: list.filter(p => hasPrice(p, "priceSociolla")).length,
+      srp: list.filter(p => hasPrice(p, "priceSrp")).length
+    };
+    
+    const missingTotal = (total - covCounts.shopee) + (total - covCounts.watson) + 
+                         (total - covCounts.guardian) + (total - covCounts.sociolla) + 
+                         (total - covCounts.srp);
+
+    return {
+      total,
+      missingTotal,
+      covCounts,
+      covPcts: {
+        shopee: total > 0 ? covCounts.shopee / total : 0,
+        watson: total > 0 ? covCounts.watson / total : 0,
+        guardian: total > 0 ? covCounts.guardian / total : 0,
+        sociolla: total > 0 ? covCounts.sociolla / total : 0,
+        srp: total > 0 ? covCounts.srp / total : 0
+      }
+    };
+  }
+
+  function renderLiveSummaryStats() {
+    if (allProducts.length === 0) return;
+    const stats = buildLiveSummaryStats(allProducts);
+    
+    document.getElementById("kpi-total-skus").innerText = stats.total;
+    
+    // Comparison KPIs are populated by renderDynamicSummaryComparison
+    // since it does the actual comparison math based on the selected benchmark.
+  }
+
+  function buildDynamicComparisonStats(products) {
+    const benchmark = getComparisonBenchmark();
+    const stats = buildLiveSummaryStats(products); // need coverage stats for the table
+    
+    const channelRows = PRICE_BENCHMARKS.filter(channel => channel.key !== benchmark.key).map(channel => {
+      const validRows = products.map(product => {
+        const benchmarkPrice = getPriceNumber(product[benchmark.priceField]);
+        const targetPrice = getPriceNumber(product[channel.priceField]);
+        const benchmarkSource = product[benchmark.sourceField] || "";
+        const targetSource = product[channel.sourceField] || "";
+        const valid =
+          benchmarkPrice !== "" &&
+          targetPrice !== "" &&
+          isComparisonSourceAvailable(benchmark, benchmarkSource) &&
+          isComparisonSourceAvailable(channel, targetSource);
+
+        if (!valid) return null;
+        const gap = targetPrice - benchmarkPrice;
+        return { gap, pct: benchmarkPrice === 0 ? "" : gap / benchmarkPrice, benchmarkPrice };
+      }).filter(Boolean);
+
+      const totalGap = validRows.reduce((sum, row) => sum + row.gap, 0);
+      const totalBenchmark = validRows.reduce((sum, row) => sum + row.benchmarkPrice, 0);
+      const weightedGap = totalBenchmark > 0 ? totalGap / totalBenchmark : "";
+      const avgGap = validRows.length > 0 ? totalGap / validRows.length : "";
+      
+      let position = "Relatif Sama";
+      if (weightedGap !== "" && weightedGap > 0.05) position = `▲ Lbh Mahal`; // Channel is more expensive
+      if (weightedGap !== "" && weightedGap < -0.05) position = `▼ Lbh Murah`; // Channel is cheaper (undercutting)
+
+      const covCount = stats.covCounts[channel.key] || 0;
+      const covPct = stats.covPcts[channel.key] || 0;
+
+      return {
+        channel: channel.displayName,
+        validSkus: validRows.length,
+        covCount: covCount,
+        covPct: covPct,
+        totalSkus: stats.total,
+        undercutCount: validRows.filter(row => row.gap < 0).length, // Channel is cheaper
+        expensiveCount: validRows.filter(row => row.gap > 0).length, // Channel is more expensive
+        samePrice: validRows.filter(row => row.gap === 0).length,
+        avgGap,
+        weightedGap,
+        position
+      };
+    });
+    
+    return channelRows;
+  }
+
+  function renderDynamicSummaryComparison() {
+    const tbody = document.getElementById("summary-table-body");
+    if (!tbody || allProducts.length === 0) return;
+
+    const benchmark = getComparisonBenchmark();
+    document.getElementById("kpi-title-undercut").innerText = `Undercut vs ${benchmark.displayName}`;
+
+    const rows = buildDynamicComparisonStats(allProducts);
+    const targetChannels = PRICE_BENCHMARKS.filter(ch => ch.key !== benchmark.key);
+    const uniqueUndercutSkus = allProducts.filter(product => {
+      const bPrice = getPriceNumber(product[benchmark.priceField]);
+      if (bPrice === "" || bPrice <= 0) return false;
+      return targetChannels.some(ch => {
+        const tPrice = getPriceNumber(product[ch.priceField]);
+        return tPrice !== "" && tPrice > 0 && tPrice < bPrice;
+      });
+    }).length;
+
+    let totalUndercutCases = 0;
+    let cheapestChannel = null;
+    let expensiveChannel = null;
+    const pickChannelByCountAndGap = (current, candidate, countKey) => {
+      if (!candidate || candidate[countKey] <= 0) return current;
+      if (!current) return candidate;
+      if (candidate[countKey] > current[countKey]) return candidate;
+      if (candidate[countKey] < current[countKey]) return current;
+      const candidateGap = candidate.avgGap === "" ? 0 : Math.abs(candidate.avgGap);
+      const currentGap = current.avgGap === "" ? 0 : Math.abs(current.avgGap);
+      return candidateGap > currentGap ? candidate : current;
+    };
+
+    tbody.innerHTML = rows.map(row => {
+      totalUndercutCases += row.undercutCount;
+      cheapestChannel = pickChannelByCountAndGap(cheapestChannel, row, "undercutCount");
+      expensiveChannel = pickChannelByCountAndGap(expensiveChannel, row, "expensiveCount");
+
+      const formattedGap = row.avgGap !== "" ? movementFormatSignedCurrency(row.avgGap) : "-";
+      const formattedPct = row.weightedGap !== "" ? movementFormatSignedPct(row.weightedGap) : "-";
+      const combinedGap = row.avgGap !== "" ? `${formattedGap} (${formattedPct})` : "-";
+
+      let positionHtml = "";
+      if (row.weightedGap > 0.05) {
+        positionHtml = `<span class="summary-status-chip status-expensive">${movementEscapeHtml(row.position)}</span>`;
+      } else if (row.weightedGap < -0.05) {
+        positionHtml = `<span class="summary-status-chip status-cheap">${movementEscapeHtml(row.position)}</span>`;
+      } else {
+        positionHtml = `<span class="summary-status-chip status-same">${movementEscapeHtml(row.position)}</span>`;
+      }
+
+      return `
+        <tr>
+          <td><strong>${movementEscapeHtml(row.channel)}</strong></td>
+          <td style="color:#ef4444; font-weight:700;">${row.undercutCount}</td>
+          <td style="color:var(--accent-green); font-weight:700;">${row.expensiveCount}</td>
+          <td>${row.samePrice}</td>
+          <td style="font-weight:600;">${combinedGap}</td>
+          <td class="status-col">${positionHtml}</td>
+        </tr>
+      `;
+    }).join("");
+
+    document.getElementById("kpi-undercut").innerText = uniqueUndercutSkus;
+    const subUndercutEl = document.getElementById("kpi-sub-undercut");
+    if (subUndercutEl) {
+      subUndercutEl.innerText = `Lebih murah dari benchmark (${totalUndercutCases} kasus)`;
+    }
+    const cheapestEl = document.getElementById("kpi-cheapest-channel");
+    const expensiveEl = document.getElementById("kpi-expensive-channel");
+    if (cheapestEl) {
+      cheapestEl.innerText = cheapestChannel ? `${cheapestChannel.channel} (${cheapestChannel.undercutCount})` : "Aman";
+      cheapestEl.style.color = cheapestChannel ? "#60a5fa" : "var(--accent-green)";
+    }
+    if (expensiveEl) {
+      expensiveEl.innerText = expensiveChannel ? `${expensiveChannel.channel} (${expensiveChannel.expensiveCount})` : "-";
+      expensiveEl.style.color = expensiveChannel ? "var(--accent-green)" : "var(--text-secondary)";
+    }
+
+    document.getElementById("summary-section").style.display = "block";
+  }
+
+  function setupInitialView() {
+    const initial = window.location.hash === "#movement" ? "movement" : window.location.hash === "#backend" ? "backend" : "products";
+    showView(initial, true);
+  }
+
+  function showView(view, skipHashUpdate) {
+    currentView = view === "movement" || view === "backend" ? view : "products";
+    const productsView = document.getElementById("products-view");
+    const backendView = document.getElementById("backend-view");
+    const movementView = document.getElementById("movement-view");
+    const productsTab = document.getElementById("tab-products");
+    const backendTab = document.getElementById("tab-backend");
+    const movementTab = document.getElementById("tab-movement");
+    const bottomBar = document.getElementById("bottom-bar");
+
+    if (productsView) productsView.style.display = currentView === "products" ? "block" : "none";
+    if (backendView) backendView.style.display = currentView === "backend" ? "block" : "none";
+    if (movementView) movementView.style.display = currentView === "movement" ? "block" : "none";
+    if (productsTab) productsTab.classList.toggle("active", currentView === "products");
+    if (backendTab) backendTab.classList.toggle("active", currentView === "backend");
+    if (movementTab) movementTab.classList.toggle("active", currentView === "movement");
+    if (bottomBar) bottomBar.style.display = currentView === "products" ? "block" : "none";
+    document.body.classList.toggle("movement-active", currentView === "movement");
+    document.body.classList.toggle("backend-active", currentView === "backend");
+
+    if (!skipHashUpdate) {
+      history.replaceState(null, "", currentView === "movement" ? "#movement" : currentView === "backend" ? "#backend" : "#products");
+    }
+
+    if (currentView === "backend") {
+      renderBackendHealthStats();
+    }
+
+    if (currentView === "movement" && !movementState.loaded && !movementState.loading) {
+      loadMovementDashboard(false);
+    }
+  }
+
+  function changeMovementLimitPoints(val) {
+    const pts = parseInt(val, 10) || 7;
+    if (movementState.limitPoints === pts) return;
+    movementState.limitPoints = pts;
+    const subtitle = document.getElementById("movement-range-subtitle");
+    if (subtitle) subtitle.innerText = `Pergerakan harga Shopee multi-product dari ${pts} update terakhir.`;
+    movementState.loaded = false;
+    loadMovementDashboard(true);
+  }
+
+  function loadMovementDashboard(force) {
+    if (movementState.loading) return;
+    if (movementState.loaded && !force) return;
+
+    movementState.loading = true;
+    const tableBody = document.getElementById("movement-table-body");
+    if (tableBody) {
+      tableBody.innerHTML = `<tr><td colspan="9" style="text-align:center;">Memuat movement data...</td></tr>`;
+    }
+    const chips = document.getElementById("movement-type-chips");
+    if (chips && movementState.availableTypes.length === 0) {
+      chips.innerHTML = `<div class="chip active">Memuat Type...</div>`;
+    }
+    const segChips = document.getElementById("movement-segment-chips");
+    if (segChips && movementState.availableSegments.length === 0) {
+      segChips.innerHTML = `<div class="chip active">Memuat Segment...</div>`;
+    }
+
+    google.script.run
+      .withSuccessHandler(data => {
+        movementState.loading = false;
+        if (!data || data.success === false) {
+          renderMovementError(data && data.message ? data.message : "Gagal memuat movement dashboard.");
+          return;
+        }
+        movementState.loaded = true;
+        movementState.data = data;
+        movementState.availableTypes = data.filters && data.filters.availableTypes ? data.filters.availableTypes : [];
+        movementState.selectedTypes = data.filters && data.filters.selectedTypes ? data.filters.selectedTypes : [];
+        movementState.availableSegments = data.filters && data.filters.availableSegments ? data.filters.availableSegments : [];
+        movementState.selectedSegments = data.filters && data.filters.selectedSegments ? data.filters.selectedSegments : [];
+        renderMovementDashboard();
+      })
+      .withFailureHandler(err => {
+        movementState.loading = false;
+        renderMovementError("Gagal memuat movement dashboard: " + err.toString());
+      })
+      .getNpdMovementDashboard({
+        types: movementState.selectedTypes,
+        segments: movementState.selectedSegments,
+        limitPoints: movementState.limitPoints || 7,
+        comparisonBase: currentComparisonBase
+      });
+  }
+
+  function renderMovementError(message) {
+    const tableBody = document.getElementById("movement-table-body");
+    if (tableBody) {
+      tableBody.innerHTML = `<tr><td colspan="9" style="text-align:center; color:#ef4444;">${movementEscapeHtml(message)}</td></tr>`;
+    }
+    document.getElementById("movement-kpi-total").innerText = "-";
+    document.getElementById("movement-kpi-coverage").innerText = "-";
+    document.getElementById("movement-kpi-up").innerText = "-";
+    document.getElementById("movement-kpi-down").innerText = "-";
+    document.getElementById("movement-kpi-avg").innerText = "-";
+    const comparisonBody = document.getElementById("movement-comparison-body");
+    if (comparisonBody) comparisonBody.innerHTML = `<tr><td colspan="7" style="text-align:center; color:#ef4444;">${movementEscapeHtml(message)}</td></tr>`;
+    renderMovementTypeChips();
+    renderMovementSegmentChips();
+  }
+
+  function renderMovementDashboard() {
+    renderMovementTypeChips();
+    renderMovementSegmentChips();
+    renderMovementKpis();
+    renderMovementChannelComparisons();
+    renderMovementChart();
+    renderAvgPriceChart();
+    renderMovementTable();
+  }
+
+  function renderMovementTypeChips() {
+    const container = document.getElementById("movement-type-chips");
+    if (!container) return;
+
+    const selected = movementState.selectedTypes && movementState.selectedTypes.length > 0 ? movementState.selectedTypes[0] : "ALL";
+    let html = `<div class="chip ${selected === 'ALL' ? 'active' : ''}" onclick="filterMovementType('ALL')">Type: ALL</div>`;
+    movementState.availableTypes.forEach((type, index) => {
+      html += `<div class="chip ${selected === type ? 'active' : ''}" onclick="filterMovementTypeByIndex(${index})">${movementEscapeHtml(type)}</div>`;
+    });
+    container.innerHTML = html;
+  }
+
+  function filterMovementTypeByIndex(index) {
+    filterMovementType(movementState.availableTypes[index] || "ALL");
+  }
+
+  function filterMovementType(type) {
+    movementState.selectedTypes = type === "ALL" ? [] : [type];
+    movementState.loaded = false;
+    loadMovementDashboard(true);
+  }
+
+  function renderMovementSegmentChips() {
+    const container = document.getElementById("movement-segment-chips");
+    if (!container) return;
+
+    const selected = movementState.selectedSegments && movementState.selectedSegments.length > 0 ? movementState.selectedSegments[0] : "ALL";
+    let html = `<div class="chip ${selected === 'ALL' ? 'active' : ''}" onclick="filterMovementSegment('ALL')">Segment: ALL</div>`;
+    movementState.availableSegments.forEach((segment, index) => {
+      html += `<div class="chip ${selected === segment ? 'active' : ''}" onclick="filterMovementSegmentByIndex(${index})">${movementEscapeHtml(segment)}</div>`;
+    });
+    container.innerHTML = html;
+  }
+
+  function filterMovementSegmentByIndex(index) {
+    filterMovementSegment(movementState.availableSegments[index] || "ALL");
+  }
+
+  function filterMovementSegment(segment) {
+    movementState.selectedSegments = segment === "ALL" ? [] : [segment];
+    movementState.loaded = false;
+    loadMovementDashboard(true);
+  }
+
+  function renderMovementKpis() {
+    const data = movementState.data || {};
+    const kpis = data.kpis || {};
+    document.getElementById("movement-kpi-total").innerText = kpis.totalTrackedSkus !== undefined ? kpis.totalTrackedSkus : "-";
+    document.getElementById("movement-kpi-coverage").innerText = movementFormatPct(kpis.latestCoverage, 0);
+    document.getElementById("movement-kpi-up").innerText = kpis.latestPriceUp !== undefined ? kpis.latestPriceUp : "-";
+    document.getElementById("movement-kpi-down").innerText = kpis.latestPriceDown !== undefined ? kpis.latestPriceDown : "-";
+    document.getElementById("movement-kpi-avg").innerText = movementFormatSignedPct(kpis.latestAvgDeltaPct);
+    const generated = document.getElementById("movement-generated-at");
+    if (generated) generated.innerText = data.generatedAt ? "Generated: " + data.generatedAt : "";
+  }
+
+  function renderMovementChannelComparisons() {
+    const tbody = document.getElementById("movement-comparison-body");
+    if (!tbody) return;
+    const rows = movementState.data && movementState.data.channelComparisons ? movementState.data.channelComparisons : [];
+    updateComparisonCopy();
+    if (rows.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;">Belum ada data comparison channel.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = rows.map(row => {
+      const positionClass = row.weightedGap > 0.05 ? "delta-down" : row.weightedGap < -0.05 ? "delta-up" : "delta-same";
+      const benchmarkCheaper = row.benchmarkCheaper !== undefined ? row.benchmarkCheaper : row.shopeeCheaper;
+      const benchmarkMoreExpensive = row.benchmarkMoreExpensive !== undefined ? row.benchmarkMoreExpensive : row.shopeeMoreExpensive;
+      return `
+        <tr>
+          <td><strong>${movementEscapeHtml(row.channel)}</strong></td>
+          <td>${row.validSkus}</td>
+          <td class="delta-down">${benchmarkCheaper}</td>
+          <td class="delta-up">${benchmarkMoreExpensive}</td>
+          <td>${row.samePrice}</td>
+          <td>${movementFormatSignedCurrency(row.avgGap)} (${movementFormatSignedPct(row.weightedGap)})</td>
+          <td class="${positionClass}">${movementEscapeHtml(row.position || "-")}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+
+  function renderMovementChart() {
+    const canvas = document.getElementById("movementChartCanvas");
+    const empty = document.getElementById("movement-chart-empty");
+    if (!canvas) return;
+    const points = movementState.data && movementState.data.points ? movementState.data.points : [];
+
+    if (movementChartInstance) {
+      movementChartInstance.destroy();
+      movementChartInstance = null;
+    }
+
+    if (points.length < 2) {
+      if (empty) empty.style.display = "flex";
+      canvas.style.display = "none";
+      return;
+    }
+
+    if (empty) empty.style.display = "none";
+    canvas.style.display = "block";
+    const ctx = canvas.getContext("2d");
+    movementChartInstance = new Chart(ctx, {
+      type: "bar",
+      data: {
+        labels: points.map(p => p.label),
+        datasets: [
+          { label: "Price Up", data: points.map(p => p.priceUp), backgroundColor: "rgba(239, 68, 68, 0.78)", borderRadius: 4 },
+          { label: "Price Down", data: points.map(p => p.priceDown), backgroundColor: "rgba(16, 185, 129, 0.78)", borderRadius: 4 },
+          { label: "Same", data: points.map(p => p.priceSame), backgroundColor: "rgba(148, 163, 184, 0.55)", borderRadius: 4 }
+        ]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: true, labels: { color: "#94a3b8", boxWidth: 10, font: { size: 11 } } },
+          tooltip: {
+            callbacks: {
+              afterBody: function(items) {
+                const point = points[items[0].dataIndex];
+                return [
+                  "Changed SKU: " + point.changedSkus,
+                  "Coverage: " + movementFormatPct(point.coverage, 0),
+                  "Avg delta: " + movementFormatSignedCurrency(point.avgDeltaAbs) + " (" + movementFormatSignedPct(point.avgDeltaPct) + ")"
+                ];
+              }
+            }
+          }
+        },
+        scales: {
+          x: { stacked: false, grid: { display: false }, ticks: { color: "#94a3b8", font: { size: 10 } } },
+          y: { beginAtZero: true, grid: { color: "rgba(255, 255, 255, 0.06)" }, ticks: { color: "#94a3b8", precision: 0 } }
+        }
+      }
+    });
+  }
+
+  function renderAvgPriceChart() {
+    const canvas = document.getElementById("avgPriceChartCanvas");
+    const empty = document.getElementById("avg-price-chart-empty");
+    if (!canvas) return;
+    const points = (movementState.data && movementState.data.points ? movementState.data.points : []).filter(p => p.avgPrice !== "" && p.avgPrice !== null && p.avgPrice !== undefined);
+
+    if (avgPriceChartInstance) {
+      avgPriceChartInstance.destroy();
+      avgPriceChartInstance = null;
+    }
+
+    if (points.length === 0) {
+      if (empty) empty.style.display = "flex";
+      canvas.style.display = "none";
+      return;
+    }
+
+    if (empty) empty.style.display = "none";
+    canvas.style.display = "block";
+
+    const compBase = currentComparisonBase || "shopee";
+    const benchmarkLabels = {
+      shopee: "Shopee",
+      watsons: "Watsons",
+      watson: "Watsons",
+      guardian: "Guardian",
+      sociolla: "Sociolla",
+      srp: "SRP"
+    };
+    const bmName = benchmarkLabels[compBase] || compBase.toUpperCase();
+
+    const datasets = [{
+      label: "Avg Shopee Price",
+      data: points.map(p => p.avgPrice),
+      borderColor: "#60a5fa",
+      backgroundColor: "rgba(96, 165, 250, 0.12)",
+      borderWidth: 2,
+      pointBackgroundColor: "#60a5fa",
+      pointRadius: 4,
+      tension: 0.3,
+      fill: compBase === "shopee"
+    }];
+
+    const bmPrices = points.map(p => p.avgBenchmarkPrice);
+    const hasBmPoints = compBase !== "shopee" && bmPrices.some(v => v !== "" && v !== null && v !== undefined && v > 0);
+    if (hasBmPoints) {
+      datasets.push({
+        label: "Avg " + bmName + " Price",
+        data: bmPrices,
+        borderColor: "#a855f7",
+        backgroundColor: "rgba(168, 85, 247, 0.12)",
+        borderWidth: 2,
+        borderDash: [5, 4],
+        pointBackgroundColor: "#a855f7",
+        pointRadius: 4,
+        tension: 0.3,
+        fill: false
+      });
+    }
+
+    const ctx = canvas.getContext("2d");
+    avgPriceChartInstance = new Chart(ctx, {
+      type: "line",
+      data: {
+        labels: points.map(p => p.label),
+        datasets: datasets
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: {
+            display: datasets.length > 1,
+            labels: { color: "#94a3b8", boxWidth: 12, font: { size: 11 } }
+          }
+        },
+        scales: {
+          x: { grid: { display: false }, ticks: { color: "#94a3b8", font: { size: 10 } } },
+          y: {
+            grid: { color: "rgba(255, 255, 255, 0.06)" },
+            ticks: { color: "#94a3b8", callback: value => "Rp " + Number(value).toLocaleString("id-ID") }
+          }
+        }
+      }
+    });
+  }
+
+  function renderMovementTable() {
+    const tbody = document.getElementById("movement-table-body");
+    if (!tbody) return;
+    const data = movementState.data || {};
+    let rows = data.productMovements ? data.productMovements.slice() : [];
+    const query = movementState.searchQuery;
+
+    if (query) {
+      rows = rows.filter(row => {
+        const haystack = [row.sku, row.name, row.segment, row.group, (row.types || []).join(" ")].join(" ").toLowerCase();
+        return haystack.includes(query);
+      });
+    }
+
+    rows.sort((a, b) => compareMovementRows(a, b));
+
+    if (rows.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;">Tidak ada product movement untuk filter ini.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = rows.map(row => {
+      const deltaClass = row.direction === "up" ? "delta-up" : row.direction === "down" ? "delta-down" : row.direction === "same" ? "delta-same" : "delta-muted";
+      const latestMovement = movementFormatDelta(row.deltaAbs, row.deltaPct, row.direction);
+      const rangeMovement = movementFormatDelta(row.sevenPointDeltaAbs, row.sevenPointDeltaPct, row.sevenPointDeltaAbs > 0 ? "up" : row.sevenPointDeltaAbs < 0 ? "down" : row.sevenPointDeltaAbs === 0 ? "same" : "insufficient");
+      return `
+        <tr>
+          <td class="movement-row-clickable" onclick="openDetailsModal('${movementJsString(row.sku)}')"><strong>${movementEscapeHtml(row.sku)}</strong></td>
+          <td class="movement-name-cell movement-row-clickable" onclick="openDetailsModal('${movementJsString(row.sku)}')">${movementEscapeHtml(row.name || "-")}</td>
+          <td>${movementEscapeHtml((row.types || []).join(", ") || "-")}</td>
+          <td>${movementEscapeHtml(row.segment || "-")}</td>
+          <td>${renderMiniPriceSeries(row.prices || [])}</td>
+          <td>${movementFormatCurrency(row.previousPrice)}</td>
+          <td>${movementFormatCurrency(row.latestPrice)}</td>
+          <td class="${deltaClass}">${latestMovement}</td>
+          <td>${rangeMovement}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+
+  function compareMovementRows(a, b) {
+    if (movementState.sortMode === "up") return (b.deltaAbs || -Infinity) - (a.deltaAbs || -Infinity);
+    if (movementState.sortMode === "down") return (a.deltaAbs || Infinity) - (b.deltaAbs || Infinity);
+    if (movementState.sortMode === "latest-high") return (b.latestPrice || 0) - (a.latestPrice || 0);
+    if (movementState.sortMode === "seven-point") return Math.abs(b.sevenPointDeltaAbs || 0) - Math.abs(a.sevenPointDeltaAbs || 0);
+    if (movementState.sortMode === "name-asc") return (a.name || "").localeCompare(b.name || "");
+    if (movementState.sortMode === "benchmark-gap") {
+      const aGap = Math.abs(a.deltaAbs || 0);
+      const bGap = Math.abs(b.deltaAbs || 0);
+      return bGap - aGap;
+    }
+    const aMove = typeof a.deltaPct === "number" ? Math.abs(a.deltaPct) : -1;
+    const bMove = typeof b.deltaPct === "number" ? Math.abs(b.deltaPct) : -1;
+    return bMove - aMove;
+  }
+
+  function filterMovementSearch(value) {
+    movementState.searchQuery = String(value || "").toLowerCase().trim();
+    renderMovementTable();
+  }
+
+  function sortMovementRows(value) {
+    movementState.sortMode = value || "largest";
+    renderMovementTable();
+  }
+
+  function renderMiniPriceSeries(prices) {
+    if (!prices || prices.length === 0) return `<span class="delta-muted">-</span>`;
+    return `<div class="mini-price-series">${prices.map((p, idx) => {
+      const hasPrice = typeof p.price === "number" && p.price > 0;
+      let trendClass = "";
+      if (hasPrice && idx > 0) {
+        const prevP = prices[idx - 1];
+        if (typeof prevP.price === "number" && prevP.price > 0) {
+          if (p.price > prevP.price) trendClass = "price-up";
+          else if (p.price < prevP.price) trendClass = "price-down";
+          else trendClass = "price-same";
+        }
+      }
+      const label = hasPrice ? movementFormatCurrency(p.price) : "-";
+      return `<span class="mini-price-point ${hasPrice ? 'has-price' : ''} ${trendClass}" title="${movementEscapeHtml(p.label + ': ' + label)}">${hasPrice ? Math.round(p.price / 1000) + 'k' : '-'}</span>`;
+    }).join("")}</div>`;
+  }
+
+  function movementFormatCurrency(value) {
+    return typeof value === "number" && !isNaN(value) ? "Rp " + Math.round(value).toLocaleString("id-ID") : "-";
+  }
+
+  function movementFormatSignedCurrency(value) {
+    if (typeof value !== "number" || isNaN(value)) return "-";
+    const sign = value > 0 ? "+" : value < 0 ? "-" : "";
+    return sign + "Rp " + Math.abs(Math.round(value)).toLocaleString("id-ID");
+  }
+
+  function movementFormatPct(value, digits) {
+    return typeof value === "number" && !isNaN(value) ? (value * 100).toFixed(digits) + "%" : "-";
+  }
+
+  function movementFormatSignedPct(value) {
+    if (typeof value !== "number" || isNaN(value)) return "-";
+    const sign = value > 0 ? "+" : "";
+    return sign + (value * 100).toFixed(1) + "%";
+  }
+
+  function movementFormatDelta(abs, pct, direction) {
+    if (typeof abs !== "number" || isNaN(abs)) return "Insufficient history";
+    const label = direction === "up" ? "Naik" : direction === "down" ? "Turun" : "Sama";
+    return `${label}: ${movementFormatSignedCurrency(abs)} (${movementFormatSignedPct(pct)})`;
+  }
+
+  function movementEscapeHtml(value) {
+    return String(value || "").replace(/[&<>'"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[ch]));
+  }
+
+  function movementJsString(value) {
+    return String(value || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  }
+
+  // Daily Progress Bar Tracker
+  function updateProgressBar() {
+    const d = new Date();
+    const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' });
+    const todayStr = formatter.format(d);
+    
+    const total = allProducts.length;
+    const updated = allProducts.filter(p => checkIsUpdatedToday(p.lastUpdated, todayStr)).length;
+    
+    const percent = total > 0 ? Math.round((updated / total) * 100) : 0;
+    
+    document.getElementById("progress-percent").innerText = percent + "%";
+    document.getElementById("progress-bar-fill").style.width = percent + "%";
+    document.getElementById("progress-text").innerText = `${updated} dari ${total} SKU Terupdate`;
+    
+    const statusIcon = document.getElementById("progress-status-icon");
+    if (percent === 100) {
+      statusIcon.innerText = "✅ Lengkap";
+      statusIcon.style.color = "var(--accent-green)";
+    } else {
+      statusIcon.innerText = "⏳ Berjalan";
+      statusIcon.style.color = "var(--text-secondary)";
+    }
+  }
+
+  // Product Details Modal & Trend Chart
+  let trendChartInstance = null; // Global tracker for chart instance
+  
+  function openProductModal(sku) {
+    openDetailsModal(sku);
+  }
+
+  function openDetailsModal(sku) {
+    const overlay = document.getElementById("details-modal-overlay");
+    const body = document.getElementById("details-modal-body");
+    const title = document.getElementById("details-modal-title");
+    if (!overlay || !body || !title) return;
+    
+    const targetSku = String(sku || "").trim().toLowerCase();
+    const p = allProducts.find(prod => String(prod.sku || "").trim().toLowerCase() === targetSku);
+    if (!p) {
+      console.warn("Product details not found for SKU:", sku);
+      return;
+    }
+    currentDetailsSku = p.sku;
+    const benchmark = getComparisonBenchmark();
+    
+    title.innerText = p.sku;
+    
+    // Build details HTML
+    body.innerHTML = `
+      <div style="font-size: 14px; font-weight: 700; color: var(--text-primary); margin-bottom: 12px; line-height: 1.4;">${p.name}</div>
+      
+      <div class="modal-detail-row">
+        <span class="modal-detail-label">Kategori / Segment</span>
+        <span class="modal-detail-value">${p.segment || '-'}</span>
+      </div>
+      <div class="modal-detail-row">
+        <span class="modal-detail-label">Isi Produk</span>
+        <span class="modal-detail-value">${p.isi || '-'}</span>
+      </div>
+      <div class="modal-detail-row">
+        <span class="modal-detail-label">Shopee Price (Hari Ini)</span>
+        <span class="modal-detail-value" style="color: var(--accent-green); font-size: 15px;">${p.priceShopee ? 'Rp ' + p.priceShopee.toLocaleString('id-ID') : '-'}</span>
+      </div>
+      <div class="modal-detail-row">
+        <span class="modal-detail-label">SRP</span>
+        <span class="modal-detail-value">${p.priceSrp ? 'Rp ' + p.priceSrp.toLocaleString('id-ID') : '-'}</span>
+      </div>
+      <div class="modal-comparison-block">
+        <div class="modal-comparison-title">Perbandingan vs ${movementEscapeHtml(benchmark.displayName)}</div>
+        ${renderComparisonGrid(p, { mode: "modal" })}
+      </div>
+      
+      <div class="chart-wrapper">
+        <div style="font-size: 12px; font-weight: 700; margin-bottom: 8px; color: var(--text-secondary); text-align: center;">📈 Tren Harga Channel (7 Update Terakhir)</div>
+        <div style="position: relative; height: 200px; width: 100%;">
+          <canvas id="priceTrendCanvas"></canvas>
+          <div id="chart-loading" style="position: absolute; top:50%; left:50%; transform:translate(-50%, -50%); font-size:12px; color:var(--text-secondary);">Memuat tren harga...</div>
+        </div>
+      </div>
+    `;
+    
+    overlay.style.display = "flex";
+    
+    // Fetch historical prices from server
+    google.script.run
+      .withSuccessHandler(history => {
+        const loadingEl = document.getElementById("chart-loading");
+        if (loadingEl) loadingEl.style.display = "none";
+        
+        renderTrendChart(history, p.priceSrp);
+      })
+      .withFailureHandler(err => {
+        const loadingEl = document.getElementById("chart-loading");
+        if (loadingEl) loadingEl.innerText = "Gagal memuat grafik.";
+      })
+      .getProductPriceHistory(p.sku);
+  }
+  
+  function closeDetailsModal() {
+    document.getElementById("details-modal-overlay").style.display = "none";
+    currentDetailsSku = "";
+    if (trendChartInstance) {
+      trendChartInstance.destroy();
+      trendChartInstance = null;
+    }
+  }
+  
+  function renderTrendChart(history, currentSrp) {
+    const canvas = document.getElementById("priceTrendCanvas");
+    if (!canvas) return;
+    
+    const ctx = canvas.getContext("2d");
+    
+    if (trendChartInstance) {
+      trendChartInstance.destroy();
+    }
+    
+    if (!history || history.length === 0) {
+      ctx.font = "12px sans-serif";
+      ctx.fillStyle = "#8e8e93";
+      ctx.textAlign = "center";
+      ctx.fillText("Data tren harga historis belum tersedia.", canvas.width / 2, canvas.height / 2);
+      return;
+    }
+    
+    const labels = history.map(h => h.date);
+    const series = [
+      { key: "shopee", label: "Shopee", color: "#3987e5" },
+      { key: "watson", label: "Watsons", color: "#008300" },
+      { key: "guardian", label: "Guardian", color: "#d55181" },
+      { key: "sociolla", label: "Sociolla", color: "#c98500" },
+      { key: "srp", label: "SRP", color: "#a78bfa" }
+    ];
+    const fallbackSrp = getPriceNumber(currentSrp);
+    const datasets = series.map(item => {
+      const isSrp = item.key === "srp";
+      return {
+        label: item.label,
+        data: history.map(h => {
+          if (typeof h[item.key] === "number" && h[item.key] > 0) return h[item.key];
+          if (isSrp && fallbackSrp !== "") return fallbackSrp;
+          return null;
+        }),
+        borderColor: item.color,
+        backgroundColor: item.color,
+        borderWidth: 2,
+        borderDash: isSrp ? [6, 4] : [],
+        pointBackgroundColor: item.color,
+        pointBorderColor: "#1f2430",
+        pointBorderWidth: 2,
+        pointRadius: 4,
+        pointHoverRadius: 6,
+        tension: 0.3,
+        fill: false,
+        spanGaps: true
+      };
+    }).filter(ds => ds.data.some(value => typeof value === "number"));
+
+    if (datasets.length === 0) {
+      ctx.font = "12px sans-serif";
+      ctx.fillStyle = "#8e8e93";
+      ctx.textAlign = "center";
+      ctx.fillText("Data tren harga channel belum tersedia.", canvas.width / 2, canvas.height / 2);
+      return;
+    }
+
+    trendChartInstance = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: labels,
+        datasets: datasets
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: "index", intersect: false },
+        plugins: {
+          legend: {
+            display: true,
+            position: "bottom",
+            labels: { color: "#94a3b8", boxWidth: 10, usePointStyle: true, pointStyle: "circle", font: { size: 10 } }
+          },
+          tooltip: {
+            callbacks: {
+              label: function(context) {
+                const value = context.parsed.y;
+                return context.dataset.label + ": " + (typeof value === "number" ? movementFormatCurrency(value) : "-");
+              }
+            }
+          }
+        },
+        scales: {
+          x: {
+            grid: { display: false },
+            ticks: { color: '#8e8e93', font: { size: 10 } }
+          },
+          y: {
+            grid: { color: 'rgba(255, 255, 255, 0.05)' },
+            ticks: {
+              color: '#8e8e93',
+              font: { size: 10 },
+              callback: function(value) {
+                return 'Rp ' + Number(value).toLocaleString('id-ID');
+              }
+            }
+          }
+        }
+      }
+    });
+  }
+
+  function buildPriceAnomalies(products) {
+    const anomalies = [];
+    (Array.isArray(products) ? products : []).forEach(p => {
+      const shopee = p.priceShopee;
+      if (typeof shopee === "number" && shopee > 0) {
+        ["priceWatson", "priceGuardian", "priceSociolla", "priceSrp"].forEach(field => {
+          const chPrice = p[field];
+          if (typeof chPrice === "number" && chPrice > 0) {
+            const ratio = chPrice / shopee;
+            if (ratio > 3 || ratio < 0.3) {
+              anomalies.push({ sku: p.sku, name: p.name, field: field, shopee: shopee, chPrice: chPrice });
+            }
+          }
+        });
+      }
+    });
+    return anomalies;
+  }
+
+  function buildBackendHealthStats(products) {
+    const list = Array.isArray(products) ? products : [];
+    const liveStats = buildLiveSummaryStats(list);
+    const anomalies = buildPriceAnomalies(list);
+    const sourceChannels = PRICE_BENCHMARKS.filter(channel => channel.sourceField);
+    let noSourceTotal = 0;
+    let unavailableSourceTotal = 0;
+
+    const coverageRows = PRICE_BENCHMARKS.map(channel => {
+      const covered = liveStats.covCounts[channel.key] || 0;
+      const missing = Math.max(liveStats.total - covered, 0);
+      let noSource = 0;
+      let unavailableSource = 0;
+
+      if (channel.sourceField) {
+        list.forEach(product => {
+          const source = String(product[channel.sourceField] || "").trim();
+          if (source === "" || source.toLowerCase() === "no source") {
+            noSource += 1;
+          } else if (!isComparisonSourceAvailable(channel, source)) {
+            unavailableSource += 1;
+          }
+        });
+      }
+
+      noSourceTotal += noSource;
+      unavailableSourceTotal += unavailableSource;
+
+      let status = "OK";
+      if (missing > 0 || noSource > 0 || unavailableSource > 0) status = "Check";
+      if (missing >= Math.max(1, liveStats.total * 0.25)) status = "Risk";
+
+      return {
+        channel: channel.displayName,
+        covered,
+        missing,
+        noSource,
+        unavailableSource,
+        coverage: liveStats.total > 0 ? covered / liveStats.total : 0,
+        total: liveStats.total,
+        status
+      };
+    });
+
+    const requiredFields = ["sku", "name", "priceShopee", "lastUpdated"];
+    const missingRequired = list.reduce((sum, product) => {
+      return sum + requiredFields.filter(field => {
+        const value = product[field];
+        return value === "" || value === null || value === undefined;
+      }).length;
+    }, 0);
+    const activeSourceRows = sourceChannels.length * liveStats.total;
+    const validComparisonRows = buildDynamicComparisonStats(list).reduce((sum, row) => sum + row.validSkus, 0);
+
+    return {
+      total: liveStats.total,
+      missingTotal: liveStats.missingTotal,
+      anomalies,
+      noSourceTotal,
+      unavailableSourceTotal,
+      coverageRows,
+      checks: [
+        {
+          label: "track_status summary",
+          value: `${liveStats.total} active SKU loaded`,
+          status: "info",
+          detail: "Web app product feed already excludes track_status=no rows."
+        },
+        {
+          label: "Benchmark completeness",
+          value: `${validComparisonRows} valid comparison pairs`,
+          status: validComparisonRows > 0 ? "ok" : "risk",
+          detail: `Current benchmark: ${getComparisonBenchmark().displayName}.`
+        },
+        {
+          label: "Required fields",
+          value: missingRequired === 0 ? "Complete" : `${missingRequired} missing cells`,
+          status: missingRequired === 0 ? "ok" : "risk",
+          detail: requiredFields.join(", ")
+        },
+        {
+          label: "MT source coverage",
+          value: `${Math.max(activeSourceRows - noSourceTotal - unavailableSourceTotal, 0)}/${activeSourceRows}`,
+          status: noSourceTotal + unavailableSourceTotal === 0 ? "ok" : "check",
+          detail: "Watsons, Guardian, and Sociolla source fields."
+        }
+      ]
+    };
+  }
+
+  function renderBackendHealthStats() {
+    if (!allProducts || allProducts.length === 0) return;
+    const stats = buildBackendHealthStats(allProducts);
+    const setText = (id, value) => {
+      const el = document.getElementById(id);
+      if (el) el.innerText = value;
+    };
+
+    setText("health-total-skus", stats.total);
+    setText("health-missing-prices", stats.missingTotal);
+    setText("health-anomaly-count", stats.anomalies.length);
+    setText("health-no-source", stats.noSourceTotal);
+    setText("health-unavailable-source", stats.unavailableSourceTotal);
+    setText("backend-health-date", "Live from current product feed");
+
+    const coverageBody = document.getElementById("backend-coverage-body");
+    if (coverageBody) {
+      coverageBody.innerHTML = stats.coverageRows.map(row => {
+        const statusClass = row.status === "OK" ? "status-ok" : row.status === "Risk" ? "status-risk" : "status-check";
+        return `
+          <tr>
+            <td><strong>${movementEscapeHtml(row.channel)}</strong></td>
+            <td>${movementFormatPct(row.coverage, 0)} (${row.covered}/${row.total})</td>
+            <td>${row.missing}</td>
+            <td>${row.noSource}</td>
+            <td>${row.unavailableSource}</td>
+            <td><span class="health-status-chip ${statusClass}">${movementEscapeHtml(row.status)}</span></td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    const checkGrid = document.getElementById("backend-check-grid");
+    if (checkGrid) {
+      checkGrid.innerHTML = stats.checks.map(check => `
+        <div class="backend-check-item check-${check.status}">
+          <div class="backend-check-label">${movementEscapeHtml(check.label)}</div>
+          <div class="backend-check-value">${movementEscapeHtml(check.value)}</div>
+          <div class="backend-check-detail">${movementEscapeHtml(check.detail)}</div>
+        </div>
+      `).join("");
+    }
+  }
+
+  // Anomaly Alert (Item 8)
+  function checkAndDisplayAnomalies() {
+    if (!allProducts || allProducts.length === 0) return;
+    const anomalies = buildPriceAnomalies(allProducts);
+
+    const banner = document.getElementById("anomaly-alert-banner");
+    const bannerText = document.getElementById("anomaly-alert-text");
+    if (banner && bannerText) {
+      if (anomalies.length > 0) {
+        bannerText.innerText = `⚠️ ${anomalies.length} anomali harga terdeteksi (perbedaan harga ekstrem / potensi salah input). Harap periksa SKU: ${anomalies.slice(0, 4).map(a => a.sku).join(", ")}${anomalies.length > 4 ? ' dll.' : ''}`;
+        banner.style.display = "flex";
+      } else {
+        banner.style.display = "none";
+      }
+    }
+  }
+
+  function dismissAnomalyAlert() {
+    const banner = document.getElementById("anomaly-alert-banner");
+    if (banner) banner.style.display = "none";
+  }
+
+  // SKU Management Panel (Item 7)
+  function openSkuModal() {
+    const overlay = document.getElementById("sku-modal-overlay");
+    if (overlay) overlay.style.display = "flex";
+    loadSkuManagement();
+  }
+
+  function closeSkuModal() {
+    const overlay = document.getElementById("sku-modal-overlay");
+    if (overlay) overlay.style.display = "none";
+  }
+
+  function loadSkuManagement() {
+    const loading = document.getElementById("sku-modal-loading");
+    const content = document.getElementById("sku-modal-content");
+    const tbody = document.getElementById("sku-modal-tbody");
+    if (loading) loading.style.display = "block";
+    if (content) content.style.display = "none";
+
+    google.script.run
+      .withSuccessHandler(function(skus) {
+        if (loading) loading.style.display = "none";
+        if (content) content.style.display = "block";
+        if (!tbody) return;
+
+        if (!skus || skus.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;">Tidak ada SKU di tracking_product.</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = skus.map(function(s) {
+          const isTracking = s.trackStatus === "yes";
+          const badgeColor = isTracking ? "var(--accent-green)" : "#ef4444";
+          const badgeBg = isTracking ? "rgba(16, 185, 129, 0.15)" : "rgba(239, 68, 68, 0.15)";
+          const buttonText = isTracking ? "Nonaktifkan" : "Aktifkan";
+
+          return `
+            <tr>
+              <td>${movementEscapeHtml(s.type || '-')}</td>
+              <td><strong>${movementEscapeHtml(s.sku)}</strong></td>
+              <td>${movementEscapeHtml(s.name || '-')}</td>
+              <td>
+                <span style="padding: 2px 8px; border-radius: 4px; color: ${badgeColor}; background: ${badgeBg}; font-weight: 600; font-size: 11px;">
+                  ${isTracking ? "YES" : "NO"}
+                </span>
+                <button type="button" onclick="toggleSkuStatus('${movementJsString(s.sku)}', '${isTracking ? "no" : "yes"}')" style="margin-left: 8px; padding: 2px 8px; font-size: 11px; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-main); color: var(--text-primary); cursor: pointer;">
+                  ${buttonText}
+                </button>
+              </td>
+            </tr>
+          `;
+        }).join("");
+      })
+      .withFailureHandler(function(err) {
+        if (loading) loading.innerText = "Gagal memuat list SKU: " + err;
+      })
+      .getSkuManagementList();
+  }
+
+  function toggleSkuStatus(sku, newStatus) {
+    google.script.run
+      .withSuccessHandler(function(res) {
+        if (res && res.success) {
+          loadSkuManagement();
+          if (typeof loadProducts === "function") loadProducts();
+        } else {
+          alert("Gagal update SKU status: " + (res ? res.message : "Unknown error"));
+        }
+      })
+      .withFailureHandler(function(err) {
+        alert("Error: " + err);
+      })
+      .updateSkuTrackStatus(sku, newStatus);
+  }
+
+  function submitAddNewSku() {
+    const typeVal = document.getElementById("new-sku-type").value.trim();
+    const codeVal = document.getElementById("new-sku-code").value.trim();
+    const linkVal = document.getElementById("new-sku-link").value.trim();
+
+    if (!codeVal) {
+      alert("Kode SKU wajib diisi.");
+      return;
+    }
+
+    google.script.run
+      .withSuccessHandler(function(res) {
+        if (res && res.success) {
+          document.getElementById("new-sku-type").value = "";
+          document.getElementById("new-sku-code").value = "";
+          document.getElementById("new-sku-link").value = "";
+          loadSkuManagement();
+          if (typeof loadProducts === "function") loadProducts();
+        } else {
+          alert("Gagal menambah SKU: " + (res ? res.message : "Unknown error"));
+        }
+      })
+      .withFailureHandler(function(err) {
+        alert("Error: " + err);
+      })
+      .addNewSku(typeVal, codeVal, linkVal);
+  }
+</script>
