@@ -11,8 +11,10 @@ const src = fs.readFileSync(file, 'utf8');
 function assert(cond, msg) { if (!cond) { console.error('FAIL: ' + msg); process.exit(1); } }
 
 // --- Static checks: no hardcoded key literals remain ---
-assert(!src.includes('SECRET_INGESTION_KEY_2026'), 'hardcoded SECRET_INGESTION_KEY_2026 still present');
-assert(!src.includes('SKINTIFIC_INGEST_2026'), 'hardcoded SKINTIFIC_INGEST_2026 still present');
+const OLD_PLACEHOLDER = 'SECRET_INGESTION_' + 'KEY_2026';
+const OLD_BRAND_KEY = 'SKINTIFIC_' + 'INGEST_2026';
+assert(!src.includes(OLD_PLACEHOLDER), 'hardcoded placeholder key still present');
+assert(!src.includes(OLD_BRAND_KEY), 'hardcoded legacy brand key still present');
 assert(/PropertiesService\.getScriptProperties\(\)\.getProperty\('INGESTION_API_KEY'\)/.test(src), 'INGESTION_API_KEY not read from Script Properties');
 
 // --- Behaviour checks: run the script in a mocked Apps Script sandbox ---
@@ -49,7 +51,7 @@ function post(sandbox, payload) {
 // Case 2: key not configured -> previously shipped placeholder value must NOT work
 {
   const sb = loadScript({});
-  const r = post(sb, { apiKey: 'SECRET_INGESTION_KEY_2026', action: 'batchUpdateShopeePrices', data: [] });
+  const r = post(sb, { apiKey: OLD_PLACEHOLDER, action: 'batchUpdateShopeePrices', data: [] });
   assert(r.status === 'error' && /not configured/i.test(r.message), 'old hardcoded placeholder must not authenticate');
 }
 // Case 3: configured, wrong key -> unauthorized
@@ -78,3 +80,4 @@ function post(sandbox, payload) {
 }
 
 console.log('PASS: 6 ingestion authentication behaviour cases + 3 static checks');
+
