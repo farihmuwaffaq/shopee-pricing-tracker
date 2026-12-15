@@ -4,3 +4,5 @@ node_modules/
 .DS_Store
 *_live.csv
 [BU1]*.csv
+__pycache__/
+*.pyc
