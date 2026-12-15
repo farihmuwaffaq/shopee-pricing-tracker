@@ -78,6 +78,16 @@ python -m pytest analytics/test_pricing_analytics.py -q
 
 ---
 
+## Definitions and thresholds
+
+- **Latest snapshot**: most recent valid date per channel + SKU (duplicate rows collapse to the latest; invalid dates are dropped).
+- **Price gap vs Shopee**: offline channel price - Shopee price, absolute and as % of Shopee price.
+- **SRP deviation**: `(price - Target SRP) / Target SRP`. Status is an *observed price comparison* (`within` when |deviation| <= 2%, else `below`/`above`), not a regulatory or contractual compliance judgment.
+- **Anomaly rules** (`ANOMALY_RULES` in `analytics/pricing_analytics.py`): negative price; missing/non-positive Shopee benchmark; channel price 0 or missing; extreme low vs Shopee (`gap_pct <= -0.70`); potential missing zero (`price < 30,000` while Shopee `>= 75,000`).
+- **Data freshness**: latest valid snapshot date and age in days (`data_freshness`).
+
+The pytest suite covers missing config/invalid auth (via the Node mock harness), duplicate observations, invalid timestamps, missing/negative/zero prices, anomaly threshold boundaries, snapshot rerun idempotency, and dashboard data loading.
+
 ## Security notes
 
 - The ingestion webhook (`doPost`) no longer contains hardcoded keys. It reads `INGESTION_API_KEY` from Apps Script Script Properties and rejects all requests when the key is not configured. If any key value from an earlier revision was ever deployed, rotate it (steps in `docs/SECURITY.md`).

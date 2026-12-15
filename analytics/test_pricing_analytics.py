@@ -67,3 +67,87 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
             print("PASS", name)
+
+
+# --- edge cases: data quality, thresholds, freshness, rerun -------------------
+
+def test_duplicate_observations_use_latest():
+    from pricing_analytics import latest_prices
+    df = pd.DataFrame({
+        "Channel": ["Watsons", "Watsons"], "SKU": ["A", "A"],
+        "date": pd.to_datetime(["2025-10-01", "2025-10-03"]), "price": [100.0, 120.0],
+    })
+    out = latest_prices(df)
+    assert len(out) == 1 and out.iloc[0]["price"] == 120.0
+
+
+def test_invalid_timestamp_is_dropped():
+    from pricing_analytics import load_npd_daily
+    df = pd.DataFrame([{
+        "Channel": "Online Shopee", "SKU": "A", "NPD Name": "x", "Segment": "s",
+        "Isi (Ml/G)": 30, "status_sku": "ok", "2025-10-01": 100000, "not-a-date": 5,
+    }])
+    tmp = Path(__file__).parent / "_tmp_invalid_date.csv"
+    df.to_csv(tmp, index=False)
+    try:
+        out = load_npd_daily(tmp)
+        assert len(out) == 1 and out.iloc[0]["date"] == pd.Timestamp("2025-10-01")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def test_missing_negative_zero_prices_flagged():
+    from pricing_analytics import price_anomalies
+    gaps = pd.DataFrame([
+        {"Channel": "Watsons", "SKU": "NEG", "shopee_price": 100000, "price": -500, "gap_pct": -1.005},
+        {"Channel": "Watsons", "SKU": "MISS", "shopee_price": 100000, "price": None, "gap_pct": None},
+        {"Channel": "Watsons", "SKU": "ZERO", "shopee_price": 100000, "price": 0, "gap_pct": -1.0},
+        {"Channel": "Watsons", "SKU": "OK", "shopee_price": 100000, "price": 99000, "gap_pct": -0.01},
+    ])
+    reasons = dict(zip(price_anomalies(gaps)["SKU"], price_anomalies(gaps)["anomaly"]))
+    assert reasons["NEG"] == "negative price"
+    assert reasons["MISS"] == "channel price 0 / missing"
+    assert reasons["ZERO"] == "channel price 0 / missing"
+    assert "OK" not in reasons
+
+
+def test_anomaly_threshold_boundaries():
+    from pricing_analytics import ANOMALY_RULES, price_anomalies
+    r = ANOMALY_RULES
+    gaps = pd.DataFrame([
+        {"Channel": "Watsons", "SKU": "EDGE", "shopee_price": 200000, "price": 200000 * (1 + r["extreme_low_pct"]), "gap_pct": r["extreme_low_pct"]},
+        {"Channel": "Watsons", "SKU": "NEAR", "shopee_price": 200000, "price": 200000 * (1 + r["extreme_low_pct"]) + 100, "gap_pct": r["extreme_low_pct"] + 0.0005},
+    ])
+    reasons = dict(zip(price_anomalies(gaps)["SKU"], price_anomalies(gaps)["anomaly"]))
+    assert reasons["EDGE"] == "extreme low vs Shopee"
+    assert "NEAR" not in reasons
+
+
+def test_missing_price_or_unknown_sku_is_not_scored():
+    from pricing_analytics import srp_compliance
+    tr = pd.DataFrame([
+        {"SKU": "A", "Product Name": "p", "Target SRP": 100000, "Shopee Price": 102000, "Watsons Price": None},
+        {"SKU": "B", "Product Name": "q", "Target SRP": None, "Shopee Price": 50000},
+    ])
+    out = srp_compliance(tr)
+    assert set(out["SKU"]) == {"A"}
+    assert out.iloc[0]["status"] == "within"  # exactly 2% boundary
+
+
+def test_freshness_and_snapshot_rerun_idempotent():
+    from pricing_analytics import run_all
+    a = run_all(*DEMO)
+    b = run_all(*DEMO)
+    assert a["latest"].equals(b["latest"]) and a["anomalies"].equals(b["anomalies"])
+    assert a["freshness"]["latest_date"] is not None
+    assert a["freshness"]["age_days"] >= 0
+
+
+def test_ingestion_auth_mock_failure_and_recovery():
+    import subprocess, shutil
+    node = shutil.which("node")
+    if not node:
+        return
+    proc = subprocess.run([node, str(ROOT / "tests" / "test-ingestion-security.js")], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "PASS" in proc.stdout
