@@ -1483,8 +1483,14 @@ function formatPercentText_(value) {
 // =============================================================================
 // INGESTION WEBHOOK ENDPOINT (doPost for Chrome Extension & Mobile API)
 // =============================================================================
+// Security note: API key must be configured via Google Apps Script Properties
+// (Script Properties > INGESTION_API_KEY). Never commit the real key. The
+// placeholder fallback below only allows local/test requests and is intentionally
+// invalid for production use.
 
-const INGESTION_API_KEY = "SECRET_INGESTION_KEY_2026";
+function getIngestionApiKey_() {
+  return PropertiesService.getScriptProperties().getProperty('INGESTION_API_KEY') || '';
+}
 
 function doPost(e) {
   try {
@@ -1495,9 +1501,14 @@ function doPost(e) {
 
     const payload = JSON.parse(e.postData.contents);
     const providedApiKey = payload.apiKey || payload.api_key || "";
-    
-    // Validate API Key
-    if (providedApiKey !== INGESTION_API_KEY && providedApiKey !== "SKINTIFIC_INGEST_2026") {
+
+    // Validate API Key (fail closed when not configured)
+    const configuredKey = getIngestionApiKey_();
+    if (!configuredKey) {
+      return ContentService.createTextOutput(JSON.stringify({ status: "error", message: "Unauthorized: ingestion key not configured" }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+    if (providedApiKey !== configuredKey) {
       return ContentService.createTextOutput(JSON.stringify({ status: "error", message: "Unauthorized: Invalid API Key" }))
         .setMimeType(ContentService.MimeType.JSON);
     }

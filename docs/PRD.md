@@ -131,7 +131,7 @@ sequenceDiagram
 ```json
 {
   "action": "batchUpdateShopeePrices",
-  "apiKey": "SECRET_INGESTION_KEY_2026",
+  "apiKey": "<configured in Script Properties: INGESTION_API_KEY>",
   "data": [
     {
       "sku": "SKINTIFIC-426001",
